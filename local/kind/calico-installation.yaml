@@ -1,0 +1,27 @@
+# Adapted from the Calico v3.33.0 operator example.
+# Install the CRDs and operator first, as described in docs/local-cluster.md.
+apiVersion: operator.tigera.io/v1
+kind: Installation
+metadata:
+  name: default
+spec:
+  variant: Calico
+  calicoNetwork:
+    linuxDataplane: Iptables
+    bgp: Disabled
+    ipPools:
+      - name: default-ipv4-ippool
+        blockSize: 26
+        # This must match networking.podSubnet in cluster.yaml.
+        cidr: 10.244.0.0/16
+        # VXLAN carries pod traffic between the Docker-container nodes.
+        encapsulation: VXLAN
+        natOutgoing: Enabled
+        nodeSelector: all()
+---
+# Native v3 Calico still needs this resource for its validation/defaulting webhooks.
+apiVersion: operator.tigera.io/v1
+kind: APIServer
+metadata:
+  name: default
+spec: {}

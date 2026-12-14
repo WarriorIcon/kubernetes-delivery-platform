@@ -1,0 +1,20 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: server-allow-client
+  namespace: network-policy-lab
+spec:
+  podSelector:
+    matchLabels:
+      app: network-policy-server
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        # Without namespaceSelector, these client labels match this namespace only.
+        - podSelector:
+            matchLabels:
+              access: allowed
+      ports:
+        - protocol: TCP
+          port: 8080
