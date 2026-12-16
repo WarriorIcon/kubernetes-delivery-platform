@@ -9,14 +9,11 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-if __package__:
-    from .gke_target import verify_target
-    from .identity import verify_identity
-else:
-    from gke_target import verify_target
-    from identity import verify_identity
+from .gke_target import verify_target
+from .identity import verify_identity
 
 LAYERS = ("foundation", "cluster", "platform", "cloud-run")
+PRIVATE = Path.home() / ".local/share/kdp/dev"
 
 
 def output(path, key):
@@ -91,9 +88,84 @@ def check_environment(private):
         raise SystemExit("Use the dedicated user ADC created by the dev login.") from None
 
 
+def check_sources(root, backend):
+    """Require the index and the raw Terraform inputs on disk to match HEAD."""
+    def git(*args):
+        return subprocess.check_output(["git", "--no-replace-objects", *args], cwd=root.parent)
+
+    suffixes = (".tf", ".tf.json", ".hcl", ".tftest.json", ".tf.example", ".tfvars.example")
+    revision = git("rev-parse", "--verify", "HEAD^{commit}").decode().strip()
+    staged = git("diff", "--cached", "--no-renames", "--name-only", "-z", revision, "--", "infra")
+    if any(os.fsdecode(name).endswith(suffixes) for name in staged.split(b"\0")):
+        raise SystemExit("Commit or restore staged Terraform inputs before deployment.")
+
+    expected = {}
+    for entry in git("ls-tree", "-r", "-z", revision, "--", "infra").split(b"\0"):
+        if entry:
+            metadata, name = entry.split(b"\t", 1)
+            if os.fsdecode(name).endswith(suffixes):
+                expected[os.fsdecode(name)] = metadata.split()[2]
+
+    found = set()
+    for directory, dirs, files in os.walk(root):
+        path = Path(directory)
+        if any((path / child).is_symlink() for child in dirs):
+            raise SystemExit("Refusing linked Terraform source directories.")
+        if ".terraform" in dirs:
+            dirs.remove(".terraform")
+        for name in files:
+            file = path / name
+            if file == backend or not name.endswith(suffixes):
+                continue
+            if file.is_symlink() or not file.is_file() or name.endswith(("override.tf", ".tf.json")):
+                raise SystemExit("Review unexpected Terraform configuration in " + path.name)
+            found.add(file.relative_to(root.parent).as_posix())
+    if not expected or found != expected.keys():
+        raise SystemExit("Review missing or unexpected Terraform files against HEAD.")
+    # Git diff alone can miss skip-worktree entries and changes hidden by clean filters.
+    if git("hash-object", "--no-filters", "--", *expected).splitlines() != list(expected.values()):
+        raise SystemExit("Commit or restore Terraform edits before deployment.")
+
+
+def check_checkout(root):
+    """Keep Terraform data ignored and detect inputs that were force-added."""
+    if any(k in os.environ for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")):
+        raise SystemExit("Use the checkout's default Git directory and index.")
+    bootstrap = root / "bootstrap/dev"
+    backend = bootstrap / "backend.gcs.tf"
+    files = [backend, bootstrap / "terraform.tfvars"]
+    for layer in ("bootstrap", *LAYERS):
+        path = bootstrap if layer == "bootstrap" else root / "live/dev" / layer
+        if not path.is_dir() or path.resolve() != path:
+            raise SystemExit("Expected an unlinked Terraform root for " + layer)
+        files.extend(path / name for name in (
+            ".terraform/terraform.tfstate", "terraform.tfstate", "terraform.tfstate.backup", "errored.tfstate",
+            f"{layer}.tfplan", "retire.tfplan", "upstream.auto.tfvars.json",
+        ))
+        if layer == "cloud-run":
+            files.extend(path / f"{phase}.tfplan" for phase in (
+                "stable", "stage", "canary", "half", "promote", "rollback",
+            ))
+    if any(file.resolve() != file for file in files):
+        raise SystemExit("Refusing linked Terraform inputs, plans or state.")
+    names = [p.relative_to(root.parent).as_posix() for p in files]
+    ignored = subprocess.run(
+        ["git", "check-ignore", "--", *names], cwd=root.parent, text=True, stdout=subprocess.PIPE
+    )
+    if ignored.returncode or set(ignored.stdout.splitlines()) != set(names):
+        raise SystemExit("Private Terraform paths must be untracked and ignored. Check git status and .gitignore.")
+    if not (bootstrap / "terraform.tfvars").is_file():
+        raise SystemExit("Copy terraform.tfvars.example to terraform.tfvars in infra/bootstrap/dev.")
+    template = bootstrap / "backend.tf.example"
+    if template.is_symlink() or (backend.exists() and backend.read_bytes() != template.read_bytes()):
+        raise SystemExit("Expected backend.gcs.tf to match backend.tf.example. Check state before proceeding.")
+
+    check_sources(root, backend)
+
+
 def preflight(root):
     """Check before bootstrap too. No Terraform workspace or state is required."""
-    check_environment(root.parent)
+    check_environment(PRIVATE)
     bootstrap = root / "bootstrap/dev"
     check_inputs(bootstrap, "terraform.tfvars")
     if (bootstrap / ".terraform/terraform.tfstate").exists():
@@ -137,7 +209,7 @@ def inputs(root, layer, project, bucket):
         values["zone"] = output(previous, "location")
         if values["zone"] != placement(root)["zone"]:
             raise SystemExit("The cluster location differs from bootstrap.")
-        values["kubeconfig_path"] = str(root.parent / "kubeconfig")
+        values["kubeconfig_path"] = str(PRIVATE / "kubeconfig")
         values["cluster_server"] = verify_target(
             values["kubeconfig_path"], project, values["zone"], output(previous, "cluster_name")
         )
@@ -172,7 +244,7 @@ def check_layer(root, layer, project, bucket, plan=None):
     if plan:
         # Saved plans embed their own provider inputs. Never print or persist plan JSON.
         if (path / plan).is_symlink() or not (path / plan).is_file():
-            raise SystemExit(f"Expected the reviewed plan in the private {layer} root.")
+            raise SystemExit(f"Expected the reviewed plan in the {layer} root.")
         saved = json.loads(subprocess.check_output(
             ["terraform", "show", "-json", plan], cwd=path, text=True, stderr=subprocess.DEVNULL
         ))
@@ -194,10 +266,11 @@ def check_platform_retired(root, bucket):
     """Require empty platform state or evidence the platform was never initialized."""
     path = root / "live/dev/platform"
     if not path.is_dir() or path.resolve() != path:
-        raise SystemExit("Expected the private platform root.")
+        raise SystemExit("Expected the platform root.")
     check_inputs(path)
-    if any(p.name == ".terraform" or ".tfstate" in p.name or ".tfplan" in p.name
-           or ".tfvars" in p.name for p in path.iterdir()):
+    if (path / ".terraform/terraform.tfstate").exists() or any(
+        ".tfstate" in p.name or ".tfplan" in p.name or ".tfvars" in p.name for p in path.iterdir()
+    ):
         check_backend(path, bucket, "dev/platform")
         require_empty_platform(path, bucket)
         return
@@ -280,10 +353,8 @@ def main():
         parser.error("init requires a layer.")
     if args.action == "refresh-platform" and args.layer:
         parser.error(f"{args.action} takes no layer.")
-    root = Path.home() / ".local/share/kdp/dev/infra"
-    here = Path(__file__).resolve().parent
-    if here != root or root.resolve() != root:
-        raise SystemExit("Run the reviewed dev.py from the private copy.")
+    root = Path(__file__).resolve().parents[1] / "infra"
+    check_checkout(root)
     account = preflight(root)
     if args.action == "preflight" and not args.layer:
         print("Verified gcloud and ADC user:", account)

@@ -30,11 +30,10 @@ class Client:
 def verified():
     """Give database setup and retirement the same target checks as Terraform."""
     os.umask(0o077)
-    root = Path.home() / ".local/share/kdp/dev/infra"
-    if Path(__file__).resolve() != root / "scripts/cluster_client.py":
-        raise SystemExit("Run the script from the reviewed private export.")
-    if subprocess.run([sys.executable, str(root / "dev.py"), "preflight", "platform"]).returncode:
+    repo = Path(__file__).resolve().parents[1]
+    if subprocess.run([sys.executable, "-m", "scripts.dev", "preflight", "platform"], cwd=repo).returncode:
         raise SystemExit("Platform preflight failed. No workload changes made.")
+    root = repo / "infra"
     return root, Client(root)
 
 

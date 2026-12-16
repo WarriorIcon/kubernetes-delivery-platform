@@ -22,11 +22,16 @@ __pycache__/
 
 # State, saved plans and private inputs. Keep provider lock files tracked.
 .terraform/
+/infra/bootstrap/dev/backend.gcs.tf
+/infra/bootstrap/dev/backend.gcs.tf.*
 *.tfstate
 *.tfstate.*
+*.tfstate~
 *.tfplan
 *.tfplan.*
+*.tfplan~
 *.plan
+*.plan.*
 tfplan
 tfplan.*
 plan.json
@@ -37,6 +42,7 @@ backend.hcl
 *.tfvars
 *.tfvars.json
 *.tfvars.*
+*.tfvars~
 !/infra/bootstrap/dev/terraform.tfvars.example
 *.tfvars.json.*
 .terraform.tfstate.lock.info
@@ -70,4 +76,3 @@ postgres_password
 server.crt
 ca.crt
 probe-*-*-*-*-*
-SOURCE_COMMIT

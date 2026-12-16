@@ -1,304 +1,99 @@
-# Deliver the shortener on GKE
+# Roll out and roll back on GKE
 
-[Prepare](#prepare-a-release) → [Install Argo CD](#install-argo-cd) → [Deploy A](#deploy-a) → [Promote and roll back](#promote-and-roll-back) → [Retire](#retire-the-workload)
-
-An **AppProject** limits the repository, namespace and resource kinds.
-An **Application** selects a Git revision, a directory and an image.
-Argo CD reads that directory and reconciles the Deployment and Service.
-The operator changes the selected directory. Pushing to main cannot by
-itself move this release.
-
-## Prepare a release
-
-Use Bash on Linux or WSL, [local prerequisites](../README.md#quick-start)
-and kubectl 1.36 with multiple wait conditions. Install the Google Cloud CLI
-and [GKE auth plugin](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/cluster-access-for-kubectl)
-before provisioning. Use a clean, reviewed checkout.
-Run blocks in order. Stop on any failure. Keep terminal output private.
-
-The first publisher runs the [shortener workflow](https://github.com/WarriorIcon/go-url-shortener/actions)
-on reviewed main using **publish**. Review all package versions before
-[making the package public](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility).
-This is irreversible. Run **verify-public** with the digest. Other operators
-only need the full verified `ghcr.io/OWNER/go-url-shortener@sha256:…` reference.
-
-From the platform root, export once. Skip `make prepare-dev` if this exact
-commit is already exported. Never replace a directory with live state.
-
-```bash
-git status -sb &&
-  kubectl version --client &&
-  gcloud version &&
-  gke-gcloud-auth-plugin --version &&
-  make check &&
-  make prepare-dev
-dev="$HOME/.local/share/kdp/dev"
-run="$dev/infra"
-test "$(git rev-parse HEAD)" = "$(cat "$run/SOURCE_COMMIT")" &&
-  read -r -p 'Full GHCR image reference: ' IMAGE &&
-  make release-ready IMAGE="${IMAGE:?}"
-```
-
-For a public fork, pass `GITOPS_REPO=https://github.com/OWNER/REPO.git` to
-`make release-ready`. Compare the printed commit and digest with the approved
-build. The helper checks the public Git files, anonymous registry manifest
-and [pinned Argo CD files](../deploy/argocd/upstream.yaml). It renders YAML
-under the private run directory. It has no Kubernetes access.
-
-**Now follow [Google Cloud setup](google-cloud.md#1-prepare-and-review-bootstrap)**
-through the platform apply, skipping the export you just completed.
-Return here with a fresh, dedicated cluster. Budget time for cleanup.
-
-## Select the cluster
-
-Run in each terminal. The preflight verifies the Google identities, state
-backend, platform inputs and live cluster endpoint. Compare the project,
-zone and server with the cluster you just created.
-
-```bash
-umask 077
-dev="$HOME/.local/share/kdp/dev"
-run="$dev/infra"
-argo="$run/argo-install"
-app=applications.argoproj.io/url-shortener
-export CLOUDSDK_CONFIG="$dev/gcloud"
-export GOOGLE_APPLICATION_CREDENTIALS="$CLOUDSDK_CONFIG/application_default_credentials.json"
-export KUBECONFIG="$dev/kubeconfig"
-
-python3 "$run/dev.py" preflight platform &&
-  project=$(terraform -chdir="$run/bootstrap/dev" output -raw project_id) &&
-  zone=$(terraform -chdir="$run/live/dev/cluster" output -raw location) &&
-  ctx="gke_${project:?}_${zone:?}_kdp-dev" &&
-  server=$(kubectl --kubeconfig="$KUBECONFIG" --context="${ctx:?}" config view --minify -o jsonpath='{.clusters[0].cluster.server}') &&
-  printf '%s\n' "$ctx" "${server:?}"
-```
-
-Define this short Bash function only after confirming the output.
-`kdev` means kubectl with the three target flags shown below. It lives
-only in this shell. Repeat setup after any change of credentials or cluster.
-
-```bash
-kdev() {
-  kubectl --kubeconfig="${KUBECONFIG:?}" --context="${ctx:?}" --server="${server:?}" "$@"
-}
-kdev get nodes &&
-  kdev get storageclass standard-rwo
-```
-
-Expect two Ready nodes with the default settings. Check for the disk
-storage class. Stop if either check fails.
+Start after [provisioning GKE](google-cloud.md). Stay in the platform repository root. Stop on any error. The [Application](../deploy/argocd/application.yaml) selects a directory at a fixed commit. Argo CD reconciles its Deployment and Service. Kubernetes replaces the pods. The database stays in place.
 
 ## Install Argo CD
 
-Review the repository, revision, destination and image. Never apply the
-unresolved template from Git or the entire download directory.
+Use a fresh, dedicated cluster. [Session helpers](../scripts/cluster.sh) verify the account, cluster and generated files. `kdev` is kubectl with the verified kubeconfig, context and server. Check the target, Git SHA, image digest and `lab-dev` destination.
 
 ```bash
-(cd "$argo" && sha256sum -c SHA256SUMS) &&
-  cat "$argo/project.yaml" "$argo/application.yaml"
+source scripts/cluster.sh && kdev get nodes && cat "$argo/application.yaml"
 ```
 
-Create the control namespace and three cluster-wide resource definitions.
-They teach Kubernetes about Applications, AppProjects and ApplicationSets.
+The [installer](../scripts/install-argo.sh) uses kubectl to create the CRDs, [namespace permissions](../deploy/argocd/access.yaml), controllers and [AppProject](../deploy/argocd/project.yaml). Run it once.
 
 ```bash
-python3 "$run/dev.py" preflight platform &&
-  (cd "$argo" && sha256sum -c SHA256SUMS) &&
-  kdev create namespace argocd &&
-  kdev create -f "$argo/application-crd.yaml" \
-    -f "$argo/applicationset-crd.yaml" -f "$argo/appproject-crd.yaml" &&
-  kdev wait --for=condition=Established --timeout=90s \
-    crd/{applications,applicationsets,appprojects}.argoproj.io
+make argo-install
 ```
 
-Install the [namespace-scoped controllers](https://argo-cd.readthedocs.io/en/stable/operator-manual/installation/).
-The [Roles](../deploy/argocd/access.yaml) allow the controller to write
-Deployments and Services in `lab-dev`. The [cluster registration](../deploy/argocd/cluster.yaml)
-uses its in-cluster identity. Tracking annotations identify the app at
-teardown. Review secret mounts carefully. A Deployment writer can run
-pods that use the namespace's credentials.
+<details>
+<summary>Open the optional dashboard or diagnose a partial install</summary>
 
-```bash
-kdev create -f "$run/deploy/argocd/access.yaml" &&
-  kdev create -f "$run/deploy/argocd/cluster.yaml" &&
-  kdev -n argocd create -f "$argo/namespace-install.yaml" &&
-  kdev -n argocd patch configmap argocd-cm --type=merge \
-    -p '{"data":{"resource.respectRBAC":"normal","application.resourceTrackingMethod":"annotation"}}' &&
-  kdev create -f "$argo/project.yaml"
-```
+In a second terminal run `source scripts/cluster.sh && kdev -n argocd port-forward --address=127.0.0.1 svc/argocd-server 8443:443`. Open https://127.0.0.1:8443. Follow the [admin login procedure](https://argo-cd.readthedocs.io/en/stable/getting_started/) privately with `kdev`. Rotate the password and remove the initial password Secret. Close the tunnel with Ctrl+C.
 
-```bash
-kdev -n argocd get pods &&
-  kdev -n argocd rollout status deployment/argocd-redis --timeout=4m &&
-  kdev -n argocd rollout status deployment/argocd-repo-server --timeout=4m &&
-  kdev -n argocd rollout status deployment/argocd-server --timeout=4m &&
-  kdev -n argocd rollout status statefulset/argocd-application-controller --timeout=4m
-```
+If installation stops, inspect `kdev get crd` and `kdev -n argocd get deploy,sts,svc,pods`. Compare the [install steps](../scripts/install-argo.sh) with the resources you created. Resume only missing steps on your dedicated cluster. Never force ownership of existing resources.
 
-**Partial setup.** If creation reports an existing resource, stop.
-Compare `kdev get crd` and `kdev -n argocd get deploy,sts,svc` with the
-verified inputs. Continue only for resources you created here. For a
-partial upstream install in your own fresh namespace, run
-`kdev -n argocd apply --server-side -f "$argo/namespace-install.yaml"`
-after checking hashes, then resume at the ConfigMap patch. Never force
-ownership or delete existing CRDs to retry.
-
-**Dashboard.** In a second [prepared terminal](#select-the-cluster) run
-
-```bash
-kdev -n argocd port-forward --address=127.0.0.1 svc/argocd-server 8443:443
-```
-
-Open https://127.0.0.1:8443. Follow the [initial admin procedure](https://argo-cd.readthedocs.io/en/stable/getting_started/)
-privately using the same target flags. Change the password and remove the
-initial password Secret. Close the tunnel with Ctrl+C. No public ingress
-or local Argo CD CLI is needed.
+</details>
 
 ## Deploy A
 
-Review [PostgreSQL](../deploy/database/postgres.yaml) and the [migration Job](../deploy/database/migrate.yaml).
-The bootstrap creates private TLS credentials and a single database
-StatefulSet. It binds the migration to the image digest and current
-volume claim UID. Look for a Bound claim, Ready database and completed Job.
+[Database bootstrap](../scripts/database.py) creates TLS credentials, a PostgreSQL StatefulSet and a migration Job. Check that the claim is Bound and the Job completed. The [probe](../deploy/probe/client.py) runs inside the cluster.
 
 ```bash
-python3 "$run/scripts/database.py" bootstrap &&
-  kdev -n lab-dev-db get sts,pods,pvc,job &&
-  kdev -n lab-dev create -k "$run/deploy/probe" &&
+python3 scripts/database.py bootstrap &&
+  kdev -n lab-dev-db get sts,pvc,job &&
+  kdev -n lab-dev create -k deploy/probe &&
   kdev -n lab-dev wait --for=condition=Ready pod/probe --timeout=150s
 ```
 
-Create the Application only if both API names are free. An existing
-Deployment or Service requires investigation. Expect creation confirmation.
+Recheck the migration against the current disk and digest. Create the Application only when both resource names are free. At each step `wait_release` checks the compared path, commit, sync, health and rollout. Confirm two Ready replicas with the expected label and image.
 
 ```bash
-python3 "$run/scripts/database.py" verify &&
-  (cd "$argo" && sha256sum -c SHA256SUMS) &&
+check_target && python3 scripts/database.py verify &&
   existing=$(kdev -n lab-dev get deployment/url-shortener service/url-shortener --ignore-not-found -o name) &&
-  test -z "$existing" &&
-  kdev create -f "$argo/application.yaml" &&
-  phase=a
+  test -z "$existing" && kdev create -f "$argo/application.yaml" && wait_release a
 ```
 
-## Verify each transition
-
-The first create sets `phase=a`. The promotion and rollback commands
-set it for subsequent runs. Repeat this block at A, B and restored A.
-Both overlays share a commit, so wait for the compared path too.
-
-```bash
-sha=$(cat "$run/SOURCE_COMMIT") &&
-  kdev -n argocd wait "$app" --timeout=6m \
-    --for="jsonpath={.status.sync.comparedTo.source.path}=deploy/shortener/${phase:?}" \
-    --for="jsonpath={.status.sync.revision}=${sha:?}" \
-    --for='jsonpath={.status.sync.status}=Synced' \
-    --for='jsonpath={.status.health.status}=Healthy' &&
-  kdev -n lab-dev rollout status deployment/url-shortener --timeout=3m &&
-  kdev -n argocd get "$app" -o custom-columns='WANT:.spec.source.path,SEEN:.status.sync.comparedTo.source.path,SHA:.status.sync.revision,SYNC:.status.sync.status,HEALTH:.status.health.status,ACTIVE:.operation.sync' &&
-  kdev -n lab-dev get pods -l app.kubernetes.io/name=url-shortener \
-  -o custom-columns='POD:.metadata.name,READY:.status.containerStatuses[0].ready,RELEASE:.metadata.labels.app\.kubernetes\.io/version,IMAGE:.spec.containers[0].image'
-```
-
-The waits are sequential. Read the final row together. Require matching
-desired and compared paths for the expected phase, the approved SHA,
-**Synced**, **Healthy** and no active sync. Confirm two Ready replicas
-at the expected release label and exact image digest. If a wait fails, stop. Inspect `kdev -n argocd describe "$app"` and pod events. A historical failed B
-operation can remain visible after A recovers.
-
-## Promote and roll back
-
-**Once at A**, seed a link. Keep this terminal open. Save the path and
-claim UID privately for the entire exercise.
+Seed **one** link. Keep this terminal open. `check_link` verifies the same volume, redirect and destination policy. Expect 307 and 422.
 
 ```bash
 claim=$(kdev -n lab-dev-db get pvc data-postgres-0 -o jsonpath='{.metadata.uid}') &&
   original=$(kdev -n lab-dev exec probe -- python3 /probe/client.py seed) &&
-  printf '%s %s\n' "${claim:?}" "${original:?}"
+  echo "$original" && check_link a
 ```
 
-**At every phase**, check the same claim, original redirect and current
-policy. Expect 307 with the original Location and creation status
-422 → 201 → 422. Never reseed to mask a failure.
+## Promote and roll back
+
+In **terminal two**, paste the original `/r/…` path. Wait for the first progress report.
 
 ```bash
-test "$(kdev -n lab-dev-db get pvc data-postgres-0 -o jsonpath='{.metadata.uid}')" = "${claim:?}" &&
-  kdev -n lab-dev exec probe -- python3 /probe/client.py check "${original:?}" "${phase:?}"
-```
-
-In a [second terminal](#select-the-cluster), paste only the original
-`/r/…` path. Wait for the first progress report before promoting.
-
-```bash
-read -r -p 'Original /r/ path: ' original &&
+source scripts/cluster.sh && read -r -p 'Original path: ' original &&
   kdev -n lab-dev exec probe -- python3 -u /probe/client.py watch "${original:?}" --seconds 900
 ```
 
-**Promote.** In terminal one inspect the JSON Patch first. The tests
-require the expected owner label, project, destination and exact A
-source. The only replacement selects B. Argo CD updates the Deployment. Kubernetes rolls the pods.
+In **terminal one**, review `$argo/promote.yaml`. The patch verifies the expected owner, project, destination and source before selecting B. Expect **307 and 201**.
 
 ```bash
-cat "$argo/promote.yaml" &&
-  python3 "$run/dev.py" preflight platform &&
-  (cd "$argo" && sha256sum -c SHA256SUMS) &&
-  kdev -n argocd patch "$app" --type=json --patch-file "$argo/promote.yaml" &&
-  phase=b
+check_target && kdev -n argocd patch "$app" --type=json --patch-file "$argo/promote.yaml" &&
+  wait_release b && check_link b
 ```
 
-Repeat [verification](#verify-each-transition) and the same-link check.
-If B is unhealthy, inspect the current Application and ensure no operation
-is running. Restore A even if the probe fails. Never bypass a rejected patch.
-
-**Roll back.** The inverse patch requires B and restores A at the same
-SHA and digest. Direct Deployment edits can be undone by self-healing.
+Roll back by restoring A in Argo CD. Direct Deployment edits can be reversed by self-healing. Expect **307 and 422**. Both releases use the same binary.
 
 ```bash
-cat "$argo/rollback.yaml" &&
-  python3 "$run/dev.py" preflight platform &&
-  (cd "$argo" && sha256sum -c SHA256SUMS) &&
-  kdev -n argocd patch "$app" --type=json --patch-file "$argo/rollback.yaml" &&
-  phase=a
+check_target && kdev -n argocd patch "$app" --type=json --patch-file "$argo/rollback.yaml" &&
+  wait_release a && check_link a
 ```
 
-Repeat verification and the same-link check. Wait for the final observer
-report. Record the sample period, request count, failures and p95. A
-truncated run cannot establish continuity. This exercises operator-directed
-configuration rollback. A binary rollout requires a new image digest.
+If B fails, inspect `kdev -n argocd describe "$app"` and events. Once no sync is active, restore A even if the probe failed. Never bypass a rejected patch or reseed the link. Record the final request count, failures, duration and p95. Report only the measured interval.
 
 ## Retire the workload
 
-Stop any tunnel and confirm the project, workloads and storage.
+Stop the tunnel. Inspect `kdev -n argocd get applications.argoproj.io`, `kdev -n lab-dev get all`, `kdev -n lab-dev-db get all,pvc` and `kdev get pv`. **Cleanup permanently deletes the demo links.** Confirm the dev project ID when prompted.
 
 ```bash
-kdev -n argocd get applications.argoproj.io &&
-  kdev -n lab-dev get deploy,svc,pods &&
-  kdev -n lab-dev-db get sts,pods,jobs,pvc &&
-  kdev get pv
+python3 scripts/retire.py
 ```
 
-**This permanently deletes all demo links.** Only after review, run the
-guarded cleanup and type the dev project ID. It verifies ownership, detaches
-the Application, deletes the workloads and waits for the disk claim and
-volume to disappear.
-
-```bash
-python3 "$run/scripts/retire.py"
-```
-
-Verify the cloud disk inventory. [Retire the platform and cluster](google-cloud.md#retire-dev-compute)
-in order. Argo CD and the CRDs leave with this dedicated cluster.
-[Cloud Run](cloud-run.md#retire-cloud-run) has independent state.
-
-If cleanup is interrupted, inspect what remains and retry the same guarded
-procedure. A new cluster requires [endpoint verification](google-cloud.md#rebuild-a-retired-cluster).
-The private database identity persists for retries. For an expired certificate,
-archive it outside Git only after verifying the old database, storage and
-Secrets have been retired. Never regenerate credentials against active data.
+Verify the disk is gone. [Retire the platform and cluster](google-cloud.md#retire-dev-compute). Argo CD leaves with the cluster. Preserve database credentials for retries until retirement is verified.
 
 ## Verification record
 
-| Scope | Evidence |
-| --- | --- |
-| Offline | Rendered resources passed schema validation. Native kubectl patches restored the original Application and rejected an unexpected revision. |
-| Local application | Go and PostgreSQL 18 over TLS passed 30 steady-state checks across sequential restarts. This did not test rolling updates or the PostgreSQL 17 container. |
-| Live | Public image verification, GKE reconciliation, traffic readings and cloud cleanup remain to be demonstrated. |
+The [public image check](https://github.com/WarriorIcon/go-url-shortener/actions/runs/49844142004) passed. Local checks cover rendering and guarded A → B → A patches. GKE reconciliation, live traffic measurements and cloud cleanup remain unverified.
+
+<details>
+<summary>Use a public fork or a new release</summary>
+
+From a published commit, run `make release-ready GITOPS_REPO=https://github.com/OWNER/REPO.git IMAGE=ghcr.io/OWNER/go-url-shortener@sha256:…` with the lowercase image owner and complete Linux amd64 digest. The helper verifies the [pinned downloads](../deploy/argocd/upstream.yaml) and writes `release.json` and `argo-install/` under `~/.local/share/kdp/dev/`. Keep HEAD fixed during the rollout. After retiring an old run, archive only those two items outside Git before preparing a different release.
+
+</details>

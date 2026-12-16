@@ -1,10 +1,9 @@
 # Dev project and Terraform state
 
-This is the shared entry point for five Terraform roots. It creates six managed resources
-for a new standalone Google Cloud project. Start with the
-[operator guide](../../../docs/google-cloud.md) and `make prepare-dev` from
-the repository root. Keep the directory layout intact so the
-[project module](../../modules/project/) resolves correctly.
+Start with the [Google Cloud guide](../../../docs/google-cloud.md) from the
+repository root. Bootstrap creates the project, budget and GCS state bucket
+shared by the GKE and Cloud Run paths. Edit only the ignored
+`infra/bootstrap/dev/terraform.tfvars` for your deployment.
 
 | File | What to trace |
 | --- | --- |
@@ -14,7 +13,7 @@ the repository root. Keep the directory layout intact so the
 | [providers.tf](providers.tf) | Default user credentials and a dedicated quota project for the Budget API. |
 | [budget.tf](budget.tf) | Project number filter and 50%, 90%, 100% actual-spend notifications. |
 | [storage.tf](storage.tf) | Private, versioned state bucket with deletion protection. |
-| [backend.tf](backend.tf) | GCS state prefix activated after bootstrap. |
+| [backend.tf.example](backend.tf.example) | GCS state prefix activated after bootstrap. |
 | [outputs.tf](outputs.tf) | Project ID, state bucket and GKE placement for later roots. |
 
 The project ID is permanent. The display name can be changed independently.
@@ -28,10 +27,10 @@ Lifecycle cleanup applies to archived generations after 30 days and five
 newer generations. A bucket-wide retention lock could prevent Terraform
 from releasing its state lock.
 
-The private working copy initially keeps the backend declaration in
-`backend.tf.pending`. Create the bucket with local state, then follow the
-[one-time migration](../../../docs/google-cloud.md#2-migrate-bootstrap-state).
-Existing installations must reconnect to their known state before planning.
+New projects start with local state. After the bucket exists, copy
+`backend.tf.example` to the ignored `backend.gcs.tf` and follow the migration
+in the [guide](../../../docs/google-cloud.md). For an existing project,
+reconnect to the correct bucket **before** planning.
 
 ## Choose GKE placement
 
@@ -43,7 +42,7 @@ chosen worker size and one surge worker.
 
 Bootstrap records these settings without creating compute. The
 [cluster root](../../live/dev/cluster/) receives the zone, machine type and
-worker count through the private handoff. Its network region follows the
+worker count via the ignored `upstream.auto.tfvars.json`. Its network region follows the
 zone. The state bucket and Cloud Run locations are configured separately.
 Keep the same inputs through teardown. If the handoff changes, stop and
 review the existing cluster state before proceeding. A zone change can

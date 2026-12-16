@@ -1,5 +1,6 @@
 .DEFAULT_GOAL := help
-RUN := $(HOME)/.local/share/kdp/dev/infra
+SHELL := /bin/bash
+IMAGE ?= ghcr.io/warrioricon/go-url-shortener@sha256:c52f9f1033bce4909d54e00aca6febc44824c6580b975ee12f000d44833ad40e
 GITOPS_REPO ?= https://github.com/WarriorIcon/kubernetes-delivery-platform.git
 PYTHON ?= python3
 FIXTURE := local/network-policy
@@ -9,25 +10,38 @@ ROOTS := infra/bootstrap/dev \
          infra/live/dev/platform \
          infra/live/dev/cloud-run
 
-.PHONY: render validate validate-terraform prepare-dev pre-push
+.PHONY: render validate validate-terraform argo-install pre-push
 render:
 	@kubectl kustomize $(FIXTURE)
 
 validate:
+	@for file in scripts/*.sh; do bash -n "$$file" || exit 1; done
+	@bash tests/cluster.sh
 	@$(PYTHON) -m unittest discover -s tests -v
 
+# Use only Terraform source, tests and locks. Leave initialized roots and private inputs alone.
 validate-terraform:
-	@test -z "$$TF_DATA_DIR" || { echo "Unset TF_DATA_DIR to keep each root independent."; exit 1; }
-	terraform fmt -check -recursive infra
-	@set -e; for root in $(ROOTS); do \
+	@set -euo pipefail; \
+	  test -z "$${TF_DATA_DIR:-}" || { echo 'Unset TF_DATA_DIR before validation.'; exit 1; }; \
+	  tmp=$$(mktemp -d); trap 'rm -rf -- "$$tmp"' EXIT; \
+	  tests=$$(git status --porcelain --untracked-files=all -- 'infra/*.tftest.*'); \
+	  test -z "$$tests" || { echo 'Review and commit Terraform tests before running them.'; exit 1; }; \
+	  git ls-files -z --cached -- 'infra/*.tf' 'infra/*.tftest.hcl' 'infra/*.terraform.lock.hcl' | \
+	    while IFS= read -r -d '' f; do \
+	      if [[ -f $$f && ! -L $$f && $$f != */backend.gcs.tf && $$f != */override.tf && $$f != *_override.tf ]]; then \
+	        cp --parents -- "$$f" "$$tmp"; \
+	      fi; \
+	    done; \
+	  cd "$$tmp"; terraform fmt -check -recursive infra; \
+	  for root in $(ROOTS); do \
 		echo "Checking $$root"; \
 		terraform -chdir="$$root" init -backend=false -input=false -lockfile=readonly; \
 		terraform -chdir="$$root" validate; \
 		terraform -chdir="$$root" test; \
 	done
 
-prepare-dev:
-	$(PYTHON) scripts/prepare_dev.py
+argo-install:
+	bash scripts/install-argo.sh
 
 # Run locally after committing. Includes intermediate commits and merge changes.
 pre-push:
@@ -38,9 +52,9 @@ pre-push:
 help:
 	@printf '%s\n' \
 	  'make preview         Compare the two local Kustomize overlays' \
-	  'make check           Run offline tests and validate all five Terraform roots' \
-	  'make prepare-dev     Export the reviewed commit to a private directory' \
-	  'make release-ready   Verify public sources and prepare Argo CD YAML (IMAGE=...@sha256:...)' \
+	  'make check           Test locally and validate all five Terraform roots' \
+	  'make argo-install    Install Argo CD on the verified GKE dev cluster' \
+	  'make release-ready   Verify GitHub and GHCR and render the pinned Argo CD release' \
 	  'See docs/delivery.md for kubectl and docs/google-cloud.md for Terraform.'
 
 check: validate validate-terraform
@@ -51,7 +65,8 @@ preview:
 	  kubectl kustomize deploy/shortener/a > "$$tmp/a"; \
 	  kubectl kustomize deploy/shortener/b > "$$tmp/b"; \
 	  diff -u --label release-a --label release-b "$$tmp/a" "$$tmp/b" || test $$? -eq 1
+	@echo 'B allows example.org. Rolling back to A removes it. No cluster was contacted.'
 
 export GITOPS_REPO IMAGE
 release-ready:
-	@$(PYTHON) -B "$(RUN)/scripts/release.py"
+	@$(PYTHON) -B scripts/release.py
