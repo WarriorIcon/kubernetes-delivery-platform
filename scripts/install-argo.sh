@@ -1,6 +1,33 @@
 #!/usr/bin/env bash
-# One-time installation on a fresh, dedicated cluster. Never take over existing resources.
+# The default action renders and checks the chart. Only --install contacts GKE.
 set -euo pipefail
+mode=${1:---check}
+case "$mode" in
+  --check|--template|--install) ;;
+  *) echo 'Expected --check, --template or --install.' >&2; exit 2 ;;
+esac
+if [[ -n ${!HELM_KUBE@} || -n ${HELM_DRIVER:-} ]]; then
+  echo 'Use a shell without Helm identity, endpoint or storage overrides.' >&2
+  exit 1
+fi
+
+version=10.20.12
+digest=f97db3ace770f5e137a21fe0faaa4b5b849276991c4062c1e88ace8b6c147d22
+tmp=$(mktemp -d)
+chart="$tmp/argo-cd-$version.tgz"
+trap 'rm -f -- "$chart"; rmdir "$tmp"' EXIT
+helm pull "https://github.com/argoproj/argo-helm/releases/download/argo-cd-$version/argo-cd-$version.tgz" --destination "$tmp"
+echo "$digest  $chart" | sha256sum --check --status || { echo 'Argo CD chart checksum mismatch.' >&2; exit 1; }
+args=(argocd "$chart" --namespace argocd --values deploy/argocd/values-dev.yaml)
+if [[ $mode == --template ]]; then
+  helm template "${args[@]}" --kube-version 1.36.0
+  exit
+fi
+helm template "${args[@]}" --kube-version 1.36.0 | "${PYTHON:-python3}" tests/helm.py
+echo "Verified Argo CD chart $version and its namespace restrictions."
+[[ $mode == --install ]] || exit 0
+
+# Create only the CRDs and bindings outside Helm. Do not adopt an existing installation.
 source scripts/cluster.sh
 kdev get storageclass standard-rwo
 kdev create namespace argocd
@@ -8,14 +35,8 @@ kdev create -f "$argo/application-crd.yaml" \
   -f "$argo/applicationset-crd.yaml" -f "$argo/appproject-crd.yaml"
 kdev wait --for=condition=Established --timeout=90s \
   crd/{applications,applicationsets,appprojects}.argoproj.io
-
-# Register this cluster and grant access only to the application's namespace.
 kdev create -f deploy/argocd/access.yaml
 kdev create -f deploy/argocd/cluster.yaml
-kdev -n argocd create -f "$argo/namespace-install.yaml"
-kdev -n argocd patch configmap argocd-cm --type=merge \
-  -p '{"data":{"resource.respectRBAC":"normal","application.resourceTrackingMethod":"annotation"}}'
+helm install "${args[@]}" --wait --timeout 6m \
+  --kubeconfig "$KUBECONFIG" --kube-context "$ctx" --kube-apiserver "$server"
 kdev create -f "$argo/project.yaml"
-for controller in deployment/argocd-{redis,repo-server,server} statefulset/argocd-application-controller; do
-  kdev -n argocd rollout status "$controller" --timeout=4m
-done

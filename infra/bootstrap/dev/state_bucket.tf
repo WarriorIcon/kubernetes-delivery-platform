@@ -1,4 +1,4 @@
-# Store the dev roots' state and recovery versions in one protected bucket.
+# Store each dev root's state and recovery versions in one protected bucket.
 resource "google_storage_bucket" "state" {
   project = module.project.project_id
   # Bucket names are publicly visible. Keep the project identifiers out of the name.

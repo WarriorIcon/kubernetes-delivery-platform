@@ -20,7 +20,9 @@ validate:
 	@$(PYTHON) -m unittest discover -s tests -v
 
 # Use only Terraform source, tests and locks. Leave initialized roots and private inputs alone.
-validate-terraform:
+.PHONY: preview-bootstrap
+preview-bootstrap: ROOTS := infra/bootstrap/dev
+validate-terraform preview-bootstrap:
 	@set -euo pipefail; \
 	  test -z "$${TF_DATA_DIR:-}" || { echo 'Unset TF_DATA_DIR before validation.'; exit 1; }; \
 	  tmp=$$(mktemp -d); trap 'rm -rf -- "$$tmp"' EXIT; \
@@ -37,11 +39,22 @@ validate-terraform:
 		echo "Checking $$root"; \
 		terraform -chdir="$$root" init -backend=false -input=false -lockfile=readonly; \
 		terraform -chdir="$$root" validate; \
-		terraform -chdir="$$root" test; \
+		if [[ "$@" == preview-bootstrap ]]; then \
+			terraform -chdir="$$root" test -filter=tests/preview.tftest.hcl -verbose; \
+		else \
+			terraform -chdir="$$root" test; \
+		fi; \
 	done
 
+.PHONY: chart-check chart-template
+chart-template:
+	@bash scripts/install-argo.sh --template
+
+chart-check:
+	@PYTHON="$(PYTHON)" bash scripts/install-argo.sh --check
+
 argo-install:
-	bash scripts/install-argo.sh
+	PYTHON="$(PYTHON)" bash scripts/install-argo.sh --install
 
 # Run locally after committing. Includes intermediate commits and merge changes.
 pre-push:
@@ -52,7 +65,10 @@ pre-push:
 help:
 	@printf '%s\n' \
 	  'make preview         Compare the two local Kustomize overlays' \
+	  'make preview-bootstrap  Show the six-resource Terraform plan with mock providers' \
 	  'make check           Test locally and validate all five Terraform roots' \
+	  'make chart-template  Render the pinned Argo CD chart locally' \
+	  'make chart-check     Verify Helm images, permissions and Services' \
 	  'make argo-install    Install Argo CD on the verified GKE dev cluster' \
 	  'make release-ready   Verify GitHub and GHCR and render the pinned Argo CD release' \
 	  'See docs/delivery.md for kubectl and docs/google-cloud.md for Terraform.'
@@ -68,5 +84,5 @@ preview:
 	@echo 'B allows example.org. Rolling back to A removes it. No cluster was contacted.'
 
 export GITOPS_REPO IMAGE
-release-ready:
+release-ready: chart-check
 	@$(PYTHON) -B scripts/release.py

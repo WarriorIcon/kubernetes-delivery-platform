@@ -124,7 +124,7 @@ class ReleaseTests(unittest.TestCase):
         shutil.copytree(Path(__file__).resolve().parents[1] / "deploy/argocd", source)
         pins = yaml.safe_load((source / "upstream.yaml").read_text())
         names = ["crds/application-crd.yaml", "crds/applicationset-crd.yaml",
-                 "crds/appproject-crd.yaml", "namespace-install.yaml"]
+                 "crds/appproject-crd.yaml"]
         self.assertCountEqual(pins["sha256"], names)
         pins["sha256"] = {name: sha256(name.encode()).hexdigest() for name in names}
         (source / "upstream.yaml").write_text(yaml.safe_dump(pins))
@@ -142,9 +142,9 @@ class ReleaseTests(unittest.TestCase):
         cache = self.argo_fixture()
         with redirect_stdout(io.StringIO()):
             release.stage_argo(self.root, self.expected)
-            release.stage_argo(self.root, self.expected)  # Reuse all four verified downloads.
+            release.stage_argo(self.root, self.expected)  # Reuse the three verified CRDs.
         checks = (cache / "SHA256SUMS").read_text().splitlines()
-        self.assertEqual(len(checks), 8)
+        self.assertEqual(len(checks), 7)
         for check in checks:
             digest, name = check.split()
             self.assertEqual(sha256((cache / name).read_bytes()).hexdigest(), digest)

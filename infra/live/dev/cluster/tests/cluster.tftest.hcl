@@ -62,6 +62,44 @@ run "dev_defaults" {
   }
 }
 
+run "zone_only_keeps_worker_defaults" {
+  command = plan
+
+  variables {
+    zone = "us-east1-b"
+  }
+
+  assert {
+    condition = (
+      output.location == "us-east1-b" &&
+      local.region == "us-east1" &&
+      var.machine_type == "e2-standard-2" &&
+      var.node_count == 2
+    )
+    error_message = "A zone override changes the network region and keeps the worker defaults."
+  }
+}
+
+run "reject_region" {
+  command = plan
+
+  variables {
+    zone = "us-central1"
+  }
+
+  expect_failures = [var.zone]
+}
+
+run "reject_unsupported_machine_type" {
+  command = plan
+
+  variables {
+    machine_type = "e2-standard-8"
+  }
+
+  expect_failures = [var.machine_type]
+}
+
 run "private_gke_placement" {
   command = plan
   variables {

@@ -6,6 +6,9 @@ fi
 umask 077
 run="$PWD/infra"
 boot="$run/bootstrap/dev"
+foundation="$run/live/dev/foundation"
+cluster="$run/live/dev/cluster"
+platform="$run/live/dev/platform"
 dev="$HOME/.local/share/kdp/dev"
 argo="$dev/argo-install"
 if [[ $(realpath -m "$dev") != "$dev" || -L $dev/gcloud || -L $dev/kubeconfig ||

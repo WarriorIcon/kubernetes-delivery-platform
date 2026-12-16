@@ -133,7 +133,7 @@ def check_checkout(root):
         raise SystemExit("Use the checkout's default Git directory and index.")
     bootstrap = root / "bootstrap/dev"
     backend = bootstrap / "backend.gcs.tf"
-    files = [backend, bootstrap / "terraform.tfvars"]
+    files = [backend, bootstrap / "terraform.tfvars", root / "live/dev/cluster/terraform.tfvars"]
     for layer in ("bootstrap", *LAYERS):
         path = bootstrap if layer == "bootstrap" else root / "live/dev" / layer
         if not path.is_dir() or path.resolve() != path:
@@ -176,23 +176,28 @@ def preflight(root):
 
 
 def check_inputs(path, allowed="upstream.auto.tfvars.json"):
-    """Reject automatic inputs other than the one file designated for each root."""
+    """The cluster root also accepts an optional local worker configuration."""
+    names = {allowed}
+    if path.name == "cluster":
+        names.add("terraform.tfvars")
     for pattern in ("terraform.tfvars", "terraform.tfvars.json", "*.auto.tfvars", "*.auto.tfvars.json"):
         for file in path.glob(pattern):
-            if file.is_symlink() or file.name != allowed:
+            if file.is_symlink() or file.name not in names:
                 raise SystemExit("Unexpected automatic variable file in " + path.name)
 
 
-def placement(root):
-    """Only forward the three validated GKE settings from bootstrap."""
-    values = json.loads(subprocess.check_output(
-        ["terraform", "output", "-json", "gke"], cwd=root / "bootstrap/dev", text=True
-    ))
-    if (not isinstance(values, dict) or set(values) != {"zone", "machine_type", "node_count"}
-            or not isinstance(values["zone"], str) or not isinstance(values["machine_type"], str)
-            or type(values["node_count"]) is not int):
-        raise SystemExit("Unexpected GKE settings. Check the bootstrap outputs.")
-    return values
+def cluster_settings(path):
+    """Ask Terraform to resolve cluster defaults and any local overrides."""
+    expression = "jsonencode({ zone = var.zone, machine_type = var.machine_type, node_count = var.node_count })"
+    encoded = subprocess.check_output(
+        ["terraform", "console", "-no-color"], input=expression + "\n", cwd=path, text=True,
+        stderr=subprocess.DEVNULL, timeout=60,
+    )
+    # The console prints the JSON string in quotes.
+    settings = json.loads(json.loads(encoded))
+    if not isinstance(settings, dict) or set(settings) != {"zone", "machine_type", "node_count"}:
+        raise SystemExit("Check the current cluster settings before applying the saved plan.")
+    return settings
 
 
 def inputs(root, layer, project, bucket):
@@ -201,14 +206,11 @@ def inputs(root, layer, project, bucket):
     if layer == "cluster":
         previous = root / "live/dev/foundation"
         check_backend(previous, bucket, "dev/foundation")
-        values.update(placement(root))
         values["node_service_account"] = output(previous, "node_service_account")
     if layer == "platform":
         previous = root / "live/dev/cluster"
         check_backend(previous, bucket, "dev/cluster")
         values["zone"] = output(previous, "location")
-        if values["zone"] != placement(root)["zone"]:
-            raise SystemExit("The cluster location differs from bootstrap.")
         values["kubeconfig_path"] = str(PRIVATE / "kubeconfig")
         values["cluster_server"] = verify_target(
             values["kubeconfig_path"], project, values["zone"], output(previous, "cluster_name")
@@ -222,7 +224,7 @@ def initialize(root, layer, project, bucket):
     values = inputs(root, layer, project, bucket)
     generated = path / "upstream.auto.tfvars.json"
     if generated.exists() and json.loads(generated.read_text()) != values:
-        raise SystemExit("Upstream values changed. Inspect the existing state and inputs first.")
+        raise SystemExit("Upstream values changed. Inspect the existing state and inputs before reinitializing.")
     subprocess.run(["terraform", "init", "-input=false", "-lockfile=readonly",
                     "-backend-config=bucket=" + bucket], cwd=path, check=True)
     check_backend(path, bucket, "dev/" + layer)
@@ -248,6 +250,8 @@ def check_layer(root, layer, project, bucket, plan=None):
         saved = json.loads(subprocess.check_output(
             ["terraform", "show", "-json", plan], cwd=path, text=True, stderr=subprocess.DEVNULL
         ))
+        if layer == "cluster":
+            expected = expected | cluster_settings(path)
         if any(saved["variables"][key]["value"] != value for key, value in expected.items()):
             raise SystemExit(f"The saved plan targets a different {layer}. Review and re-plan.")
         # Ordinary plans can also replace the cluster or a namespace.
@@ -378,5 +382,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, subprocess.CalledProcessError, ValueError, KeyError):
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError):
         sys.exit("Stopped. Check the current root, backend and private inputs before retrying.")
