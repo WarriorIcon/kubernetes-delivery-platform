@@ -1,0 +1,11 @@
+# Copy privately with make prepare-dev. These sample IDs fail validation.
+# Choose a globally unique, permanent ID without personal information.
+# Replace "example" with your team or portfolio prefix, e.g. atlas-k8s-delivery-dev.
+project_id   = "example-k8s-delivery-dev"
+project_name = "Kubernetes Delivery - Dev"
+
+# Use your own active billing account, its currency and a monthly alert amount.
+# Alerts do not cap spending.
+billing_account_id = "000000-000000-000000"
+budget_currency    = "USD"
+monthly_budget     = 10
