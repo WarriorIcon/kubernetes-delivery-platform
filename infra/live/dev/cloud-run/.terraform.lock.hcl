@@ -3,7 +3,7 @@
 
 provider "registry.terraform.io/hashicorp/google" {
   version     = "8.12.0"
-  constraints = ">= 8.12.0, 8.12.0, < 9.0.0"
+  constraints = ">= 8.12.0, 8.12.0"
   hashes = [
     "h1:es4kOf5hndCahoF3bLHmsLKX93JpkeuThvKQ4Pnm6m8=",
     "zh:0b486637c4f4a2ff260dcf98e0ab74aa2655884c27df909fc79de9c2829ea6ef",

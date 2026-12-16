@@ -3,7 +3,7 @@
 
 provider "registry.terraform.io/hashicorp/kubernetes" {
   version     = "3.6.0"
-  constraints = ">= 3.6.0, 3.6.0, < 4.0.0"
+  constraints = ">= 3.6.0, 3.6.0"
   hashes = [
     "h1:vgBOGF6Gqh47jSt0VEECv31kdcQN4oeV6Hwfx+uW/hw=",
     "zh:0b4bd8819243925ba473d917345ab0c4cbf0b6e008e80ecbe2523c712a6c4d5d",

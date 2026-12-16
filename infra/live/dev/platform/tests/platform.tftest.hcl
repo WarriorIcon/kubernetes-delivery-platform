@@ -2,6 +2,7 @@ mock_provider "kubernetes" {}
 
 variables {
   project_id      = "example-dev-000001"
+  cluster_server  = "https://gke-example.us-central1-a.gke.goog"
   kubeconfig_path = "/example/private/kubeconfig"
 }
 
@@ -41,6 +42,34 @@ run "two_dev_namespaces" {
     ])
     error_message = "Allow only the probe to the API and the API and migration job to PostgreSQL."
   }
+}
+
+run "alternate_dev_zone" {
+  command = plan
+  variables {
+    zone           = "us-west1-b"
+    cluster_server = "https://gke-example.us-west1-b.gke.goog"
+  }
+  assert {
+    condition     = output.context == "gke_example-dev-000001_us-west1-b_kdp-dev"
+    error_message = "The named context must follow the configured cluster zone."
+  }
+}
+
+run "reject_insecure_endpoint" {
+  command = plan
+  variables {
+    cluster_server = "http://gke-example.us-central1-a.gke.goog"
+  }
+  expect_failures = [var.cluster_server]
+}
+
+run "reject_non_gke_endpoint" {
+  command = plan
+  variables {
+    cluster_server = "https://gke-example.us-central1-a.gke.goog.example.org"
+  }
+  expect_failures = [var.cluster_server]
 }
 
 run "reject_relative_kubeconfig" {

@@ -62,6 +62,20 @@ run "dev_defaults" {
   }
 }
 
+run "private_gke_placement" {
+  command = plan
+  variables {
+    zone         = "us-central1-b"
+    machine_type = "e2-medium"
+    node_count   = 3
+  }
+
+  assert {
+    condition     = output.location == "us-central1-b" && local.region == "us-central1"
+    error_message = "Use the supplied zone for the cluster and its parent region for the network."
+  }
+}
+
 run "network" {
   command = plan
   module {
@@ -146,6 +160,8 @@ run "cluster_and_workers" {
   assert {
     condition = (
       google_container_node_pool.workers.node_count == var.node_count &&
+      google_container_node_pool.workers.node_config[0].machine_type == var.machine_type &&
+      google_container_node_pool.workers.location == var.zone &&
       google_container_node_pool.workers.management[0].auto_repair &&
       google_container_node_pool.workers.management[0].auto_upgrade &&
       google_container_node_pool.workers.upgrade_settings[0].max_surge == 1 &&

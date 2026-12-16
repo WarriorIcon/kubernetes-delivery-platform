@@ -24,7 +24,9 @@ jobs:
             sudo apt-get install -y --no-install-recommends python3-yaml
           fi
       - name: Render and test the platform configuration offline
-        run: make validate PYTHON=/usr/bin/python3
+        run: |
+          make preview
+          make validate PYTHON=/usr/bin/python3
 
   terraform:
     runs-on: ubuntu-24.04

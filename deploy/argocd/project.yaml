@@ -1,0 +1,21 @@
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: delivery
+  namespace: argocd
+spec:
+  description: Shortener API on this cluster
+  # The operator substitutes the reviewed repository, including for public forks.
+  sourceRepos:
+    - https://github.com/WarriorIcon/kubernetes-delivery-platform.git
+  destinations:
+    - server: https://kubernetes.default.svc
+      namespace: lab-dev
+  clusterResourceBlacklist:
+    - group: "*"
+      kind: "*"
+  namespaceResourceWhitelist:
+    - group: apps
+      kind: Deployment
+    - group: ""
+      kind: Service

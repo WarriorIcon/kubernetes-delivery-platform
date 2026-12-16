@@ -1,92 +1,79 @@
 # Kubernetes Delivery Platform
 
-Provision a private-node GKE cluster on Google Cloud with Terraform. Give the
-API and database separate namespaces, limit what each can consume, and test
-which requests cross the boundary.
+Deploy a Go URL shortener to Google Kubernetes Engine (GKE). Change which
+destinations it accepts, then roll back while a client keeps checking the
+same PostgreSQL-backed link.
 
-**Delivery goal.** Build [Go URL Shortener](https://github.com/WarriorIcon/go-url-shortener)
-in GitHub Actions and publish to GitHub Container Registry (GHCR). A reviewed
-Git change will pin the image digest. Argo CD will reconcile that release on GKE.
-The rollback test will restore the previous Git revision and verify that a link
-created before deployment still redirects to the same destination.
-
-[Verify locally](#quick-start) · [Provision GKE](docs/google-cloud.md) ·
-[Roll out on Cloud Run](docs/cloud-run.md) · [Inspect local results](docs/results.md)
-
-## Project status
-
-| Scope | Evidence |
-| --- | --- |
-| **Verified locally** | On a three-node kind cluster with Calico, two clients reached the same Service. After applying the [ingress policies](docs/network-policy.md), only the allowed client received an HTTP response. [See the results](docs/results.md). |
-| **Implemented and mock-tested** | Terraform defines a project, budget, versioned state, network, GKE cluster and namespace baseline. A separate Cloud Run example shifts traffic between two sample revisions. Live provisioning, routing and teardown still need verification. |
-| **Next milestone** | Deploy the Go service and PostgreSQL, then demonstrate an Argo CD rollout and rollback under continuous client checks. The current baseline creates the policies ahead of those workloads. |
-
-## Infrastructure and delivery
-
-```mermaid
-flowchart LR
-    Source["Reviewed source"] --> CI["Public CI · validation only"]
-    Source --> Operator["Private Terraform session"]
-    Operator --> Bootstrap["Project · budget · GCS state"]
-    Bootstrap --> Foundation["GKE APIs · node identity"]
-    Foundation --> Cluster["VPC · NAT · zonal GKE"]
-    Cluster --> Platform["Namespaces · quotas · RBAC"]
-    Bootstrap --> Run["Cloud Run · separate sample"]
-    Platform -.-> Release["Planned · Argo CD release"]
-    Pin["Reviewed Git revision + GHCR digest"] -.-> Release
-```
+Terraform provisions Google Cloud. Argo CD reads a pinned Git commit and
+reconciles the API Deployment and Service. The operator controls promotion
+with `kubectl`. GitHub Actions validates the platform without cloud credentials.
 
 ## Quick start
 
-From the repository root on Linux or WSL, run the checks without cloud
-credentials. Install Make, Python 3.10+ with PyYAML, kubectl and Terraform
-1.11+ (tested on 1.17.3). Terraform downloads the locked providers.
+With Git, GNU Make and kubectl on Linux or WSL, compare the two releases
+without a cluster, Docker or a cloud account.
 
 ```bash
-make render              # Inspect the Kubernetes manifests
-make validate            # Check the manifests and operator safeguards
-make validate-terraform  # Check formatting, initialize without backends and run mock plans
+git clone https://github.com/WarriorIcon/kubernetes-delivery-platform.git
+cd kubernetes-delivery-platform
+kubectl kustomize deploy/shortener/a
+make preview
 ```
 
-| Goal | Start here | Additional requirements |
-| --- | --- | --- |
-| Reproduce cross-node network isolation | [Create a three-node kind cluster](docs/local-cluster.md), then [run both clients](docs/network-policy.md) | Docker and kind |
-| Provision GKE and the namespace baseline | [Dev operator guide](docs/google-cloud.md) | Bash, Google Cloud CLI, GKE auth plugin and a billing account |
-| Stage, promote and roll back a serverless revision | [Cloud Run guide](docs/cloud-run.md) | Bash, Google Cloud CLI with Cloud Run proxy, curl and a billing account |
+The kubectl command renders a Deployment and a Service from
+the [base](deploy/shortener/base/) and [overlay A](deploy/shortener/a/).
+The preview compares that YAML with [overlay B](deploy/shortener/b/).
+Look for a new pod label and an extra destination in `ALLOWED_ORIGINS`.
+Both renders use a placeholder until you supply a verified image digest.
 
-For either cloud path, `make prepare-dev` copies the reviewed Terraform
-source and an [input template](infra/bootstrap/dev/terraform.tfvars.example)
-outside Git. It performs no cloud operations. Review the project, cost
-and permissions before applying each plan.
+| Expected behavior | A | B | A restored |
+| --- | --- | --- | --- |
+| Create a link to example.org | 422 | 201 | 422 |
+| Follow the original example.com link | 307 | 307 | 307 |
 
-## Terraform layout
+## Run it
 
-Each root owns a separate state prefix in one versioned bucket. Choose
-either path after bootstrap. GKE and Cloud Run can be retired independently.
+| Goal | Guide |
+| --- | --- |
+| Deploy the shortener to GKE and observe a rollback | [Prepare the image, provision, install Argo CD and roll out](docs/delivery.md) |
+| Review the infrastructure and teardown order | [Five Terraform roots and private state](docs/google-cloud.md) |
+| Compare revision traffic splitting without GKE | [Cloud Run with two hello-app versions](docs/cloud-run.md) |
+| Test pod isolation on a local three-node cluster | [kind setup](docs/local-cluster.md) · [Calico policies](docs/network-policy.md) · [Results](docs/results.md) |
 
-| Root | Responsibility | Lifetime |
-| --- | --- | --- |
-| [bootstrap](infra/bootstrap/dev/) | Standalone project, billing, shared APIs, budget and state storage | Protected |
-| [foundation](infra/live/dev/foundation/) | GKE APIs and a dedicated worker identity | Retained across GKE sessions |
-| [cluster](infra/live/dev/cluster/) | VPC, subnet, outbound NAT, zonal GKE Standard and worker pool | [Disposable](docs/google-cloud.md#retire-dev-compute) |
-| [platform](infra/live/dev/platform/) | Application and database namespaces, quotas, service accounts, RBAC and ingress policies | Retire before the cluster |
-| [cloud-run](infra/live/dev/cloud-run/) | Authenticated sample service, runtime identity and revision traffic | [Disposable](docs/cloud-run.md#retire-cloud-run) |
+For offline tests, install Python 3.10+, PyYAML, OpenSSL and Terraform
+`>= 1.11, < 2.0` (tested with 1.17.3). Run `make check`. Provider downloads
+need network access. Tests use mock providers and never initialize live state.
 
-## Design decisions
+For a live GKE run, install the Google Cloud CLI and the
+[GKE authentication plugin](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/cluster-access-for-kubectl)
+before provisioning. Use kubectl 1.36 for the rollout checks.
 
-- **Access.** [Public CI](.github/workflows/validate.yml) has read-only
-  repository access and no cloud credentials. The operator reviews live
-  plans privately. The [GKE control plane](infra/modules/gke-cluster/)
-  uses IAM-authorized DNS access with direct IP access disabled.
-  Private workers reach registries through [Cloud NAT](infra/modules/network/nat.tf).
-- **Workload isolation.** The [ingress rules](infra/live/dev/platform/network_policy.tf)
-  admit probes to the API and allow the API and migration job to reach
-  PostgreSQL on TCP 5432. The [namespace baseline](infra/modules/kube-baseline/)
-  limits storage claims and blocks NodePort and LoadBalancer Services.
-- **Rollback.** The [Cloud Run module](infra/modules/cloud-run/) separates
-  the container template from routing. Rollback sends requests to the
-  original revision while retaining the candidate for inspection.
+## How a release reaches GKE
 
-The GKE defaults favor short sessions. A single zone and fixed worker
-pool limit availability and capacity. Review [costs and operating limits](docs/google-cloud.md#scope-and-cost)
-before creating compute.
+```mermaid
+flowchart LR
+    App["Go URL Shortener"] -->|GitHub Actions| Image["GHCR image"]
+    Git["Platform Git commit"] -->|Kustomize| CD["Argo CD on GKE"]
+    CD -->|Deployment and Service| API["Two API pods"]
+    Image -->|Digest| API
+    API -->|TLS| DB["PostgreSQL · 10 GiB claim"]
+    Probe["In-cluster client"] -->|Service DNS| API
+```
+
+The [application repository](https://github.com/WarriorIcon/go-url-shortener)
+owns the binary. GKE needs a public Linux amd64 image digest. No second
+checkout is needed. The [Application](deploy/argocd/application.yaml)
+selects an overlay. A path change triggers a rolling configuration update
+with one surge pod and zero planned unavailable replicas. Argo CD keeps
+the selected version in sync. The [probe](deploy/probe/client.py) measures
+failures and latency during both transitions.
+
+**Scope.** This single-zone example uses one database replica. It has no
+database failover or uptime guarantee. [Verification status](docs/delivery.md#verification-record)
+separates local evidence from the pending public image and live GKE run.
+
+**Cost and access.** Both cloud paths use a new standalone, billable Google
+Cloud project. Keep credentials, variables, plans and state outside Git.
+Review each Terraform plan privately. [Retire GKE](docs/google-cloud.md#retire-dev-compute)
+and [Cloud Run](docs/cloud-run.md#retire-cloud-run) separately. The project,
+state bucket, budget and any GKE foundation remain until explicitly retired.
