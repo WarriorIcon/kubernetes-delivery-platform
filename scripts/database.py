@@ -205,7 +205,7 @@ if __name__ == "__main__":
     root, kube = verified()
     image = release.load(root)["image"]
     if action == "bootstrap":
-        bootstrap(kube, root.parent / "database", image)
+        bootstrap(kube, Path.home() / ".local/share/kdp/dev/database", image)
     else:
         verify_migration(kube, image)
     print("Migration complete for the current volume and approved image.")

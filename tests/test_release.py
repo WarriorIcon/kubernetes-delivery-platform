@@ -32,13 +32,20 @@ class ReleaseTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name).resolve()
-        self.lock = self.root / "release.json"
-        self.commit = self.root / "SOURCE_COMMIT"
-        self.commit.write_bytes((REVISION + "\n").encode())
+        home = Path(temp.name).resolve()
+        private = patch.object(Path, "home", return_value=home)
+        private.start()
+        self.addCleanup(private.stop)
+        self.root = home / "checkout/infra"
+        self.root.mkdir(parents=True)
+        self.runtime = home / ".local/share/kdp/dev"
+        self.lock = self.runtime / "release.json"
+        git = patch("scripts.release.subprocess.check_output", return_value=REVISION + "\n")
+        self.head = git.start()
+        self.addCleanup(git.stop)
         self.sources = []
         for name in release.SOURCES:
-            path = self.root / "deploy/shortener" / name
+            path = self.root.parent / "deploy/shortener" / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(name)
             self.sources.append(path.read_bytes())
@@ -53,10 +60,14 @@ class ReleaseTests(unittest.TestCase):
         self.response.read.side_effect = [*self.sources, TOKEN, self.body]
 
     def test_anonymous_verification_and_offline_load(self):
-        (self.root / "deploy/shortener/unrelated.yaml").touch()
+        (self.root.parent / "deploy/shortener/unrelated.yaml").touch()
         self.assertEqual(release.prepare(self.root, REPO, self.image), self.expected)
+        self.assertEqual(self.head.call_args.args[0], ["git", "rev-parse", "--verify", "HEAD^{commit}"])
+        self.assertEqual(self.head.call_args.kwargs["cwd"], self.root.parent)
+        self.assertFalse(list(self.root.parent.rglob("release.json")))
         if os.name == "posix":
             self.assertEqual(self.lock.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(self.runtime.stat().st_mode & 0o777, 0o700)
         self.assertEqual(json.loads(self.lock.read_bytes()), self.expected)
         calls = self.network.return_value.request.call_args_list
         self.assertEqual(len(calls), len(self.sources) + 2)
@@ -81,11 +92,35 @@ class ReleaseTests(unittest.TestCase):
         self.network.reset_mock()
         with self.assertRaises(SystemExit):
             release.prepare(self.root, REPO, reference(b"other"))
-        self.network.assert_not_called()
         self.assertEqual(release.load(self.root), self.expected)
+        self.head.return_value = "2" * 40
+        with self.assertRaises(SystemExit):
+            release.prepare(self.root, REPO, self.image)
+        self.network.assert_not_called()
+        self.assertEqual(json.loads(self.lock.read_bytes()), self.expected)
+
+    def test_changed_checkout_during_verification_leaves_no_lock(self):
+        self.head.side_effect = [REVISION, "2" * 40]
+        with self.assertRaisesRegex(SystemExit, "HEAD changed"):
+            release.prepare(self.root, REPO, self.image)
+        self.assertFalse(self.lock.exists())
+
+    @unittest.skipUnless(os.name == "posix", "Linux filesystem permissions and links")
+    def test_refuses_linked_or_shared_runtime_before_contacting_github(self):
+        self.runtime.parent.mkdir(parents=True)
+        self.runtime.symlink_to(self.root)
+        with self.assertRaises(SystemExit):
+            release.prepare(self.root, REPO, self.image)
+        self.runtime.unlink()
+        self.runtime.mkdir()
+        self.runtime.chmod(0o755)
+        with self.assertRaises(SystemExit):
+            release.prepare(self.root, REPO, self.image)
+        self.network.assert_not_called()
+        self.assertFalse(self.lock.exists())
 
     def argo_fixture(self):
-        source = self.root / "deploy/argocd"
+        source = self.root.parent / "deploy/argocd"
         shutil.copytree(Path(__file__).resolve().parents[1] / "deploy/argocd", source)
         pins = yaml.safe_load((source / "upstream.yaml").read_text())
         names = ["crds/application-crd.yaml", "crds/applicationset-crd.yaml",
@@ -94,7 +129,7 @@ class ReleaseTests(unittest.TestCase):
         pins["sha256"] = {name: sha256(name.encode()).hexdigest() for name in names}
         (source / "upstream.yaml").write_text(yaml.safe_dump(pins))
         self.response.read.side_effect = [name.encode() for name in sorted(names)]
-        return self.root / "argo-install"
+        return self.runtime / "argo-install"
 
     def test_unverified_argo_download_does_not_stage_an_install(self):
         cache = self.argo_fixture()
@@ -118,6 +153,20 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "Unexpected changes"):
             release.stage_argo(self.root, self.expected)
         self.assertEqual(path.read_text(), "manual change")
+
+    def test_check_rejects_changed_or_missing_manifests_without_fetching(self):
+        cache = self.argo_fixture()
+        with redirect_stdout(io.StringIO()):
+            release.stage_argo(self.root, self.expected)
+        self.network.reset_mock()
+        release.stage_argo(self.root, self.expected, check=True)
+        (cache / "rollback.yaml").write_text("unexpected")
+        with self.assertRaisesRegex(SystemExit, "Unexpected Argo"):
+            release.stage_argo(self.root, self.expected, check=True)
+        (cache / "application-crd.yaml").unlink()
+        with self.assertRaisesRegex(SystemExit, "Missing Argo"):
+            release.stage_argo(self.root, self.expected, check=True)
+        self.network.assert_not_called()
 
     def test_scoped_project_and_release_a(self):
         cache = self.argo_fixture()
@@ -166,13 +215,14 @@ class ReleaseTests(unittest.TestCase):
         ]:
             with self.subTest(repo=repo), self.assertRaises(SystemExit):
                 release.prepare(self.root, repo, image)
-        self.commit.write_text("main")
+        self.head.return_value = "main"
         with self.assertRaises(SystemExit):
             release.prepare(self.root, REPO, self.image)
         self.network.assert_not_called()
         self.assertFalse(self.lock.exists())
 
     def test_offline_lock_requires_exact_fields_current_revision_and_private_mode(self):
+        self.runtime.mkdir(mode=0o700, parents=True)
         for invalid in [{}, [], {**self.expected, "extra": True}, {**self.expected, "revision": "2" * 40},
                         {**self.expected, "image": "latest"}, {**self.expected, "repo": None}]:
             self.lock.write_text(json.dumps(invalid))

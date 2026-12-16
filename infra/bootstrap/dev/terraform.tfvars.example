@@ -1,4 +1,5 @@
-# Copy privately with make prepare-dev. These sample IDs fail validation.
+# Copy to terraform.tfvars in this directory. Edit only that ignored file.
+# These sample IDs are intentionally rejected by validation.
 # Choose a globally unique, permanent ID without personal information.
 # Replace "example" with your team or portfolio prefix, e.g. atlas-k8s-delivery-dev.
 project_id   = "example-k8s-delivery-dev"
@@ -10,7 +11,7 @@ billing_account_id = "000000-000000-000000"
 budget_currency    = "USD"
 monthly_budget     = 10
 
-# Optional GKE defaults. Edit only the fields you need in the private copy.
+# Optional GKE defaults. Edit only the fields you need in terraform.tfvars.
 # Bootstrap records these values. Only the cluster root creates workers.
 gke = {
   zone         = "us-central1-a"

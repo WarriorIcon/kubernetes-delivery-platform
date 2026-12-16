@@ -3,14 +3,16 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from scripts import dev, prepare_dev
+from scripts import dev
 
 REPO = Path(__file__).resolve().parents[1]
+ROOTS = ("bootstrap/dev", *(f"live/dev/{layer}" for layer in dev.LAYERS))
 PROJECT = "atlas-k8s-delivery-dev"
 BUCKET = "tfstate-dev-" + "a" * 24
 ZONE = "us-central1-b"
@@ -22,10 +24,87 @@ class OperatorTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.run_dir = Path(tmp.name) / "dev/infra"
+        self.run_dir = Path(tmp.name).resolve() / "repo/infra"
+        self.private = Path(tmp.name).resolve() / "private"
+        self.private.mkdir()
+        runtime = patch.object(dev, "PRIVATE", self.private)
+        runtime.start()
+        self.addCleanup(runtime.stop)
         self.live = self.run_dir / "live/dev"
-        for rel in prepare_dev.ROOTS:
+        for rel in ROOTS:
             (self.run_dir / rel).mkdir(parents=True)
+
+    @patch.dict(os.environ, {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}, clear=True)
+    def test_checkout_uses_only_ignored_local_inputs(self):
+        repo = self.run_dir.parent
+        bootstrap = self.run_dir / "bootstrap/dev"
+        module = self.run_dir / "modules/network"
+        module.mkdir(parents=True)
+        shutil.copy(REPO / ".gitignore", repo)
+        for name in ("backend.tf.example", "terraform.tfvars.example"):
+            shutil.copy(REPO / "infra/bootstrap/dev" / name, bootstrap)
+        (bootstrap / "tests").mkdir()
+        config = module / "main.tf"
+        lock = bootstrap / ".terraform.lock.hcl"
+        test = bootstrap / "tests/bootstrap.tftest.hcl"
+        for file in (config, lock, test):
+            file.write_bytes(b"# reviewed\n")
+
+        def git(*args):
+            subprocess.run([
+                "git", "-c", "core.autocrlf=false", "-c", "core.hooksPath=.disabled-hooks",
+                "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", *args,
+            ], cwd=repo, check=True)
+
+        git("init", "-q")
+        git("add", "--", ".gitignore", "infra")
+        git("commit", "--no-gpg-sign", "-qm", "Reviewed fixture")
+        with self.assertRaisesRegex(SystemExit, "Copy terraform.tfvars.example"):
+            dev.check_checkout(self.run_dir)
+        (bootstrap / "terraform.tfvars").touch()
+        dev.check_checkout(self.run_dir)
+
+        for file in (config, lock, test, bootstrap / "backend.tf.example"):
+            original = file.read_bytes()
+            file.write_bytes(b"# local edits\n")
+            with self.subTest(file=file), self.assertRaisesRegex(SystemExit, "Terraform edits"):
+                dev.check_checkout(self.run_dir)
+            file.write_bytes(original)
+        test.unlink()
+        with self.assertRaisesRegex(SystemExit, "missing"):
+            dev.check_checkout(self.run_dir)
+        git("restore", "--", "infra/bootstrap/dev/tests/bootstrap.tftest.hcl")
+        config.write_bytes(b"# staged\n")
+        git("add", "--", "infra/modules/network/main.tf")
+        config.write_bytes(b"# reviewed\n")
+        with self.assertRaisesRegex(SystemExit, "staged"):
+            dev.check_checkout(self.run_dir)
+        git("restore", "--staged", "--", "infra/modules/network/main.tf")
+
+        backend = bootstrap / "backend.gcs.tf"
+        backend.write_text("changed")
+        with self.assertRaisesRegex(SystemExit, "backend.gcs.tf"):
+            dev.check_checkout(self.run_dir)
+        shutil.copy(bootstrap / "backend.tf.example", backend)
+        dev.check_checkout(self.run_dir)
+
+        if os.name == "posix":
+            link = self.live / "cloud-run/promote.tfplan"
+            link.symlink_to(bootstrap / "terraform.tfvars")
+            with self.assertRaisesRegex(SystemExit, "linked"):
+                dev.check_checkout(self.run_dir)
+            link.unlink()
+
+        for file in (bootstrap / "extra.tf", module / "override.tf", module / "extra.tf.json"):
+            file.touch()
+            with self.subTest(file=file), self.assertRaisesRegex(SystemExit, "unexpected Terraform"):
+                dev.check_checkout(self.run_dir)
+            file.unlink()
+
+        # Simulate an accidentally tracked input with an empty fixture in this temporary repository.
+        git("add", "-f", "infra/bootstrap/dev/terraform.tfvars")
+        with self.assertRaisesRegex(SystemExit, "untracked and ignored"):
+            dev.check_checkout(self.run_dir)
 
     def test_public_template_uses_placeholder_ids(self):
         template = (REPO / "infra/bootstrap/dev/terraform.tfvars.example").read_text()
@@ -54,7 +133,7 @@ class OperatorTests(unittest.TestCase):
     def test_handoffs_exclude_billing(self, target, placement, run, output, check):
         email = "kdp-dev-gke-nodes@" + PROJECT + ".iam.gserviceaccount.com"
         output.side_effect = [email, ZONE, "kdp-dev"]
-        kubeconfig = self.run_dir.parent / "kubeconfig"
+        kubeconfig = self.private / "kubeconfig"
         kubeconfig.touch()
         expected = {
             "foundation": {},
@@ -91,13 +170,13 @@ class OperatorTests(unittest.TestCase):
         self.assertEqual(json.loads(values.read_text()), {"project_id": PROJECT})
 
     def test_independent_state_prefixes(self):
-        for rel in prepare_dev.ROOTS:
+        for rel in ROOTS:
             layer = "bootstrap" if rel == "bootstrap/dev" else Path(rel).name
-            backend = REPO / "infra" / rel / "backend.tf"
+            backend = REPO / "infra" / rel / ("backend.tf.example" if layer == "bootstrap" else "backend.tf")
             self.assertRegex(backend.read_text(), rf'prefix\s*=\s*"dev/{layer}"')
 
     def private_environment(self):
-        private = self.run_dir.parent
+        private = self.private
         config = private / "gcloud"
         config.mkdir()
         adc = config / "application_default_credentials.json"
@@ -123,11 +202,11 @@ class OperatorTests(unittest.TestCase):
         ):
             with self.subTest(key=key), patch.dict("os.environ", {**environment, key: "unexpected"}, clear=True):
                 with self.assertRaises(SystemExit):
-                    dev.check_environment(self.run_dir.parent)
+                    dev.check_environment(self.private)
 
     def test_accept_private_operator_environment(self):
         with patch.dict("os.environ", self.private_environment(), clear=True):
-            dev.check_environment(self.run_dir.parent)
+            dev.check_environment(self.private)
 
     def test_require_private_credentials(self):
         environment = self.private_environment()
@@ -139,7 +218,7 @@ class OperatorTests(unittest.TestCase):
                     else:
                         os.environ[key] = value
                     with self.assertRaises(SystemExit):
-                        dev.check_environment(self.run_dir.parent)
+                        dev.check_environment(self.private)
 
     def test_refuse_missing_or_empty_adc(self):
         environment = self.private_environment()
@@ -147,10 +226,10 @@ class OperatorTests(unittest.TestCase):
         with patch.dict("os.environ", environment, clear=True):
             adc.write_text("")
             with self.assertRaises(SystemExit):
-                dev.check_environment(self.run_dir.parent)
+                dev.check_environment(self.private)
             adc.unlink()
             with self.assertRaises(SystemExit):
-                dev.check_environment(self.run_dir.parent)
+                dev.check_environment(self.private)
 
     @patch("scripts.dev.check_backend")
     def test_platform_rejects_unreviewed_vars_before_state_access(self, check):
@@ -224,7 +303,7 @@ class OperatorTests(unittest.TestCase):
     @patch("scripts.dev.subprocess.run")
     def test_remapped_context_blocks_platform_init_and_preflight(self, run, output, placement, backend):
         output.side_effect = [ZONE, "kdp-dev"] * 2
-        (self.run_dir.parent / "kubeconfig").touch()
+        (self.private / "kubeconfig").touch()
         view = {
             "contexts": [{"name": f"gke_{PROJECT}_{ZONE}_kdp-dev", "context": {"cluster": "alias"}}],
             "clusters": [{"name": "alias", "cluster": {"server": "https://other.invalid"}}],
@@ -247,7 +326,7 @@ class OperatorTests(unittest.TestCase):
         plan = "platform.tfplan"
         (path / plan).touch()
         values = {"project_id": PROJECT, "zone": ZONE, "cluster_server": SERVER,
-                  "kubeconfig_path": str(self.run_dir.parent / "kubeconfig")}
+                  "kubeconfig_path": str(self.private / "kubeconfig")}
         (path / "upstream.auto.tfvars.json").write_text(json.dumps(values))
         variables = {key: {"value": value} for key, value in values.items()}
         show.return_value = json.dumps({"variables": variables})
@@ -295,6 +374,7 @@ class OperatorTests(unittest.TestCase):
     def test_cluster_retirement_verifies_platform_state(self, pull, describe, backend):
         path = self.live / "platform"
         (path / ".terraform").mkdir()
+        (path / ".terraform/terraform.tfstate").touch()
         pull.return_value = json.dumps({"lineage": "dev", "resources": [{"type": "kubernetes_namespace_v1"}]})
         with self.assertRaisesRegex(SystemExit, "empty platform state"):
             dev.check_platform_retired(self.run_dir, BUCKET)
@@ -309,6 +389,8 @@ class OperatorTests(unittest.TestCase):
 
     @patch("scripts.dev.subprocess.check_output")
     def test_never_initialized_platform_requires_positive_listing(self, listing):
+        # An offline init may have populated a provider cache without configuring a backend.
+        (self.live / "platform/.terraform").mkdir()
         prefix = f"gs://{BUCKET}/dev/"
         valid = f"{prefix}bootstrap/\n{prefix}cluster/\n{prefix}foundation/\n"
         listing.return_value = valid
@@ -380,7 +462,7 @@ class OperatorTests(unittest.TestCase):
     def test_refresh_refuses_missing_unreadable_or_populated_state(self, inputs, check, pull, describe):
         path = self.live / "platform/upstream.auto.tfvars.json"
         before = {"project_id": PROJECT, "zone": ZONE, "cluster_server": SERVER,
-                  "kubeconfig_path": str(self.run_dir.parent / "kubeconfig")}
+                  "kubeconfig_path": str(self.private / "kubeconfig")}
         path.write_text(json.dumps(before))
         inputs.return_value = {**before, "cluster_server": "https://rebuilt.example.gke.goog"}
         for data in ("", "invalid", "{}", '{"resources":[]}', '{"lineage":"old","resources":[{}]}'):
@@ -403,7 +485,7 @@ class OperatorTests(unittest.TestCase):
     def test_refresh_refuses_target_changes_and_backend_mismatch(self, inputs, check, run):
         path = self.live / "platform/upstream.auto.tfvars.json"
         before = {"project_id": PROJECT, "zone": ZONE, "cluster_server": SERVER,
-                  "kubeconfig_path": str(self.run_dir.parent / "kubeconfig")}
+                  "kubeconfig_path": str(self.private / "kubeconfig")}
         path.write_text(json.dumps(before))
         for change in ({"project_id": "other-project"}, {"zone": "us-central1-a"},
                        {"kubeconfig_path": "/other"}, {"cluster_server": SERVER}):

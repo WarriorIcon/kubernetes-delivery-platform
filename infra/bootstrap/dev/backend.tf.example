@@ -1,0 +1,6 @@
+# Copy to backend.gcs.tf after creating the bucket, then migrate local state.
+terraform {
+  backend "gcs" {
+    prefix = "dev/bootstrap"
+  }
+}

@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 import re
 import stat
+import sys
+import subprocess
 import time
 from urllib.parse import urlencode
 
@@ -85,23 +87,40 @@ def _read(path):
     return path.read_bytes()
 
 
+def _runtime():
+    """Keep generated files outside the checkout. Refuse linked directories."""
+    directory = Path.home() / ".local/share/kdp/dev"
+    try:
+        if directory.resolve() != directory:
+            raise ValueError
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if os.name == "posix" and directory.stat().st_mode & 0o077:
+            raise ValueError
+    except (OSError, RuntimeError, ValueError):
+        raise SystemExit(f"Expected a private directory at {directory} (mode 0700, no symlinks).") from None
+    return directory
+
+
 def _binding(root, repo, image):
     if not isinstance(repo, str) or not REPO.fullmatch(repo):
         raise SystemExit("Use a public https://github.com/OWNER/REPOSITORY.git URL.")
     if not isinstance(image, str) or not IMAGE.fullmatch(image):
         raise SystemExit("Pin ghcr.io/OWNER/go-url-shortener by its lowercase sha256 digest.")
     try:
-        revision = _read(root / "SOURCE_COMMIT").decode("ascii").removesuffix("\n")
+        revision = subprocess.check_output(
+            ["git", "rev-parse", "--verify", "HEAD^{commit}"], cwd=root.parent,
+            text=True, stderr=subprocess.DEVNULL,
+        ).strip()
         if not re.fullmatch(r"[a-f0-9]{40}", revision):
             raise ValueError
-    except (OSError, ValueError):
-        raise SystemExit("Verify the private SOURCE_COMMIT before preparing a release.") from None
+    except (OSError, ValueError, subprocess.CalledProcessError):
+        raise SystemExit("Run make release-ready from a Git checkout with a published commit.") from None
     return {"repo": repo, "image": image, "revision": revision}
 
 
 def load(root: Path):
     """Read the private release lock without contacting the registry."""
-    path = root / "release.json"
+    path = _runtime() / "release.json"
     try:
         data = json.loads(_read(path))
         if os.name == "posix" and stat.S_IMODE(path.stat().st_mode) != 0o600:
@@ -116,7 +135,7 @@ def load(root: Path):
 def prepare(root: Path, repo: str, image: str):
     """Check anonymous access before exclusively creating the private release lock."""
     data = _binding(root, repo, image)
-    path = root / "release.json"
+    path = _runtime() / "release.json"
     if (path.exists() or path.is_symlink()) and load(root) != data:
         raise SystemExit("This run is already bound to a different release.")
     if "SSLKEYLOGFILE" in os.environ:
@@ -125,18 +144,18 @@ def prepare(root: Path, repo: str, image: str):
     try:
         for filename in SOURCES:
             source = f"deploy/shortener/{filename}"
-            local = _read(root / source)
+            local = _read(root.parent / source)
             if _get("raw.githubusercontent.com", f"/{public}/{data['revision']}/{source}") != local:
                 raise ValueError
     except (OSError, ValueError, http.client.HTTPException):
-        raise SystemExit("Could not match the public GitHub manifests to this private revision. Check publication and retry.") from None
+        raise SystemExit("Check that deploy/shortener matches the published GitHub commit at HEAD.") from None
     try:
         _verify_image(*IMAGE.fullmatch(image).groups())
     except (OSError, ValueError, KeyError, TypeError, RecursionError, http.client.HTTPException):
         raise SystemExit("Cannot verify the public GHCR manifest. Check visibility, digest and Linux amd64 support.") from None
 
     if _binding(root, repo, image) != data:
-        raise SystemExit("The private revision changed during release verification.")
+        raise SystemExit("HEAD changed during release verification. Review the new commit and retry.")
     try:
         with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as stream:
             json.dump(data, stream, indent=2)
@@ -149,10 +168,10 @@ def prepare(root: Path, repo: str, image: str):
     return data
 
 
-def stage_argo(root, lock):
+def stage_argo(root, lock, *, check=False):
     """Verify the upstream bytes and resolve the two local templates for release A."""
-    source = root / "deploy/argocd"
-    cache = root / "argo-install"
+    source = root.parent / "deploy/argocd"
+    cache = _runtime() / "argo-install"
     if cache.is_symlink():
         raise SystemExit("Refusing a linked Argo CD directory.")
     pins = yaml.safe_load(_read(source / "upstream.yaml"))
@@ -160,6 +179,8 @@ def stage_argo(root, lock):
     for name, checksum in pins["sha256"].items():
         path = cache / Path(name).name
         url = f"/argoproj/argo-cd/{pins['version']}/manifests/{name}"
+        if check and not path.exists():
+            raise SystemExit("Missing Argo CD files. Run make release-ready.")
         body = _read(path) if path.exists() else _get("raw.githubusercontent.com", url)
         if sha256(body).hexdigest() != checksum:
             raise SystemExit(f"Argo CD checksum failed for {name}.")
@@ -190,6 +211,10 @@ def stage_argo(root, lock):
     files["SHA256SUMS"] = "".join(f"{sha256(body).hexdigest()}  {name}\n" for name, body in files.items()).encode()
 
     # A rerun may complete interrupted preparation, but never overwrite an operator's changes.
+    if check:
+        if any(_read(cache / name) != body for name, body in files.items()):
+            raise SystemExit("Unexpected Argo CD inputs. Inspect the release before continuing.")
+        return
     cache.mkdir(mode=0o700, exist_ok=True)
     for name, body in files.items():
         path = cache / name
@@ -200,17 +225,23 @@ def stage_argo(root, lock):
             with path.open("xb") as stream:
                 stream.write(body)
     print("Inspect project.yaml, application.yaml, promote.yaml and rollback.yaml in", cache)
-    print('Run (cd "$run/argo-install" && sha256sum -c SHA256SUMS)')
 
 
 if __name__ == "__main__":
     os.umask(0o077)
-    root = Path.home() / ".local/share/kdp/dev/infra"
-    if Path(__file__).resolve() != root / "scripts/release.py":
-        raise SystemExit("Use make release-ready after make prepare-dev.")
-    lock = prepare(root, os.environ.get("GITOPS_REPO", DEFAULT_REPO), os.environ.get("IMAGE", ""))
+    root = Path(__file__).resolve().parents[1] / "infra"
+    if sys.argv[1:] not in ([], ["--check"]):
+        sys.exit("Usage: release.py [--check]")
+    check = bool(sys.argv[1:])
+    changed = subprocess.run(
+        ["git", "status", "--porcelain", "--untracked-files=all", "--", "infra", "deploy"],
+        cwd=root.parent, stdout=subprocess.PIPE,
+    )
+    if changed.returncode or changed.stdout:
+        sys.exit("Use infra/ and deploy/ from the reviewed public commit. Check git status.")
+    lock = load(root) if check else prepare(root, os.environ.get("GITOPS_REPO", DEFAULT_REPO), os.environ.get("IMAGE", ""))
     try:
-        stage_argo(root, lock)
+        stage_argo(root, lock, check=check)
     except (OSError, ValueError, KeyError, yaml.YAMLError, http.client.HTTPException):
         raise SystemExit("Check the private Argo CD inputs and access to the upstream release.") from None
     print("Verified", lock["repo"], lock["revision"], lock["image"])
