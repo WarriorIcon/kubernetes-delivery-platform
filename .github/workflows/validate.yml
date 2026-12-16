@@ -28,6 +28,14 @@ jobs:
           make preview
           make validate PYTHON=/usr/bin/python3
 
+      - name: Verify the scoped Argo CD chart
+        run: |
+          set -euo pipefail
+          curl -fsSL https://get.helm.sh/helm-v4.3.3-linux-amd64.tar.gz -o "$RUNNER_TEMP/helm.tgz"
+          echo "6cdf79e68da335e67f615c89c9ff090ff4733dbfef5ee8fd5f93ffbdd7460656  $RUNNER_TEMP/helm.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/helm.tgz" -C "$RUNNER_TEMP" linux-amd64/helm
+          PATH="$RUNNER_TEMP/linux-amd64:$PATH" make chart-check PYTHON=/usr/bin/python3
+
   terraform:
     runs-on: ubuntu-24.04
     timeout-minutes: 5

@@ -10,11 +10,3 @@ project_name = "Kubernetes Delivery - Dev"
 billing_account_id = "000000-000000-000000"
 budget_currency    = "USD"
 monthly_budget     = 10
-
-# Optional GKE defaults. Edit only the fields you need in terraform.tfvars.
-# Bootstrap records these values. Only the cluster root creates workers.
-gke = {
-  zone         = "us-central1-a"
-  machine_type = "e2-standard-2"
-  node_count   = 2
-}

@@ -1,0 +1,28 @@
+# Cluster-scoped CRDs are installed from the upstream Argo CD release.
+crds:
+  install: false
+createClusterRoles: false
+createAggregateRoles: false
+
+global:
+  image:
+    # Keep the workload images aligned with the upstream CRDs.
+    tag: v3.6.7
+  networkPolicy:
+    create: true
+
+configs:
+  cm:
+    users.anonymous.enabled: false
+    exec.enabled: false
+    resource.respectRBAC: normal
+    application.resourceTrackingMethod: annotation
+
+server:
+  service:
+    type: ClusterIP
+
+dex:
+  enabled: false
+notifications:
+  enabled: false

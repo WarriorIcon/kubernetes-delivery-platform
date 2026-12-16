@@ -10,7 +10,7 @@ Use a fresh, dedicated cluster. [Session helpers](../scripts/cluster.sh) verify 
 source scripts/cluster.sh && kdev get nodes && cat "$argo/application.yaml"
 ```
 
-The [installer](../scripts/install-argo.sh) uses kubectl to create the CRDs, [namespace permissions](../deploy/argocd/access.yaml), controllers and [AppProject](../deploy/argocd/project.yaml). Run it once.
+Inspect the [dev values](../deploy/argocd/values-dev.yaml) with `make chart-template | less` and press `q` to exit. The [installer](../scripts/install-argo.sh) verifies the chart checksum and checks its rendered permissions. It creates the three pinned CRDs, [scoped access](../deploy/argocd/access.yaml) and cluster registration with kubectl, installs the controllers with Helm, then creates the [AppProject](../deploy/argocd/project.yaml). Run it once.
 
 ```bash
 make argo-install
@@ -21,7 +21,7 @@ make argo-install
 
 In a second terminal run `source scripts/cluster.sh && kdev -n argocd port-forward --address=127.0.0.1 svc/argocd-server 8443:443`. Open https://127.0.0.1:8443. Follow the [admin login procedure](https://argo-cd.readthedocs.io/en/stable/getting_started/) privately with `kdev`. Rotate the password and remove the initial password Secret. Close the tunnel with Ctrl+C.
 
-If installation stops, inspect `kdev get crd` and `kdev -n argocd get deploy,sts,svc,pods`. Compare the [install steps](../scripts/install-argo.sh) with the resources you created. Resume only missing steps on your dedicated cluster. Never force ownership of existing resources.
+If installation stops, check `helm status argocd -n argocd --kubeconfig "$KUBECONFIG" --kube-context "$ctx" --kube-apiserver "$server"`. Inspect `kdev get crd` and `kdev -n argocd get deploy,sts,svc,pods`. Compare the [install steps](../scripts/install-argo.sh) with the resources you created. Resume only missing steps on your dedicated cluster. Never force ownership of existing resources. Keep the dashboard private.
 
 </details>
 
@@ -89,7 +89,7 @@ Verify the disk is gone. [Retire the platform and cluster](google-cloud.md#retir
 
 ## Verification record
 
-The [public image check](https://github.com/WarriorIcon/go-url-shortener/actions/runs/49844142004) passed. Local checks cover rendering and guarded A → B → A patches. GKE reconciliation, live traffic measurements and cloud cleanup remain unverified.
+The [public image check](https://github.com/WarriorIcon/go-url-shortener/actions/runs/49844142004) passed. The dev project and state bucket were provisioned on Google Cloud. Migration to GCS was followed by a no-change plan. Local checks cover Helm rendering, namespace permissions and guarded A → B → A patches. Live GKE delivery, traffic measurements and cleanup remain unverified.
 
 <details>
 <summary>Use a public fork or a new release</summary>

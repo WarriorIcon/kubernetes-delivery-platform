@@ -16,15 +16,16 @@ Use a private, unsynced Linux directory such as `~/src` in WSL. Start Bash at th
 
 ## 1. Prepare and review bootstrap
 
-[Session setup](../scripts/session.sh) sets private file permissions and selects a dedicated gcloud profile and kubeconfig under `~/.local/share/kdp/dev`. Terraform runs in this checkout. Stop on any error.
+[Session setup](../scripts/session.sh) sets private file permissions and selects a dedicated gcloud profile and kubeconfig under `~/.local/share/kdp/dev`. It sets `$boot`, `$foundation`, `$cluster` and `$platform` to the Terraform directories in this checkout. Stop on any error.
 
 ```bash
 source scripts/session.sh &&
-  cp -n "$boot/terraform.tfvars.example" "$boot/terraform.tfvars" &&
+  test ! -e "$boot/terraform.tfvars" &&
+  cp "$boot/terraform.tfvars.example" "$boot/terraform.tfvars" &&
   git check-ignore -v "$boot/terraform.tfvars"
 ```
 
-Confirm Git ignores the file. The first login sets up the CLI and Terraform's Application Default Credentials (ADC). [Preflight](../scripts/dev.py) checks both identify the same user.
+If the file already exists, preserve it and verify its ignore rule directly. The first login sets up the CLI and Terraform's Application Default Credentials (ADC). [Preflight](../scripts/dev.py) checks both identify the same user.
 
 ```bash
 if [[ ! -e "${GOOGLE_APPLICATION_CREDENTIALS:?}" ]]; then
@@ -32,7 +33,7 @@ if [[ ! -e "${GOOGLE_APPLICATION_CREDENTIALS:?}" ]]; then
 fi && python3 -m scripts.dev preflight && gcloud billing accounts list --filter='open=true'
 ```
 
-Edit **`infra/bootstrap/dev/terraform.tfvars`** in your editor. Replace both example IDs, match the billing currency and set a monthly alert. The [project ID](https://docs.cloud.google.com/resource-manager/docs/creating-managing-projects) must be globally unique and permanent. The display name can change. Review [GKE placement](../infra/bootstrap/dev/README.md#choose-gke-placement) now.
+Edit **`infra/bootstrap/dev/terraform.tfvars`** in your editor. Replace both example IDs, match the billing currency and set a monthly alert. The [project ID](https://docs.cloud.google.com/resource-manager/docs/creating-managing-projects) must be globally unique and permanent. The display name can change.
 
 ```bash
 python3 -m scripts.dev preflight &&
@@ -64,12 +65,12 @@ python3 -m scripts.dev preflight &&
   gcloud storage ls "gs://$bucket/"
 ```
 
-Activate the [GCS backend](../infra/bootstrap/dev/backend.tf.example) once. Confirm Terraform's copy prompt only for the verified empty bucket.
+Back up the local `terraform.tfstate` in a private location outside Git. Activate the [GCS backend](../infra/bootstrap/dev/backend.tf.example) once. Confirm Terraform's copy prompt only for the verified empty bucket.
 
 ```bash
 python3 -m scripts.dev preflight &&
   test ! -e "$boot/backend.gcs.tf" &&
-  cp -n "$boot/backend.tf.example" "$boot/backend.gcs.tf" &&
+  cp "$boot/backend.tf.example" "$boot/backend.gcs.tf" &&
   terraform -chdir="$boot" init -migrate-state -lockfile=readonly -backend-config="bucket=${bucket:?}" &&
   gcloud storage objects describe "gs://$bucket/dev/bootstrap/default.tfstate" --format='value(name)' &&
   terraform -chdir="$boot" state list &&
@@ -81,12 +82,11 @@ Require matching addresses and **No changes** (exit 0). Preserve local backups u
 
 ## 3. GKE foundation and cluster
 
+Review the [cluster defaults and optional overrides](../infra/live/dev/cluster/README.md#choose-gke-placement). The cluster root owns worker sizing and location. Bootstrap supplies only the project and state bucket.
+
 `init` checks the identity, bucket, state prefix and default workspace, runs `terraform init`, and passes the required outputs to each root in ignored `upstream.auto.tfvars.json`. You approve each plan.
 
 ```bash
-foundation="$run/live/dev/foundation"
-cluster="$run/live/dev/cluster"
-platform="$run/live/dev/platform"
 python3 -m scripts.dev init foundation &&
   terraform -chdir="$foundation" plan -input=false -out=foundation.tfplan
 ```
@@ -136,8 +136,6 @@ python3 -m scripts.dev preflight platform --plan platform.tfplan &&
 [Retire the workload](delivery.md#retire-the-workload) first. Namespace deletion can destroy data. Check claims, disks and external services because [GKE can retain disks](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/deleting-a-cluster). Keep the cluster reachable until platform state is empty.
 
 ```bash
-platform="$run/live/dev/platform"
-cluster="$run/live/dev/cluster"
 python3 -m scripts.dev preflight platform &&
   terraform -chdir="$platform" plan -destroy -input=false -out=retire.tfplan
 ```
@@ -170,11 +168,11 @@ Confirm empty state. Check GKE, VMs, disks, addresses, forwarding rules, NAT and
 
 ## Resume and update
 
-Run `source scripts/session.sh` at the reviewed root in each terminal. Keep the original inputs and backend. Never repeat bootstrap from empty state for an existing project. For an older deployment, preserve its entire directory and establish which state is authoritative before changing anything.
+Run `source scripts/session.sh` at the reviewed root in each terminal. If bootstrap previously exposed a `gke` output, follow the [cluster upgrade notes](../infra/live/dev/cluster/README.md#upgrade-from-bootstrap-settings) before planning. Keep the original inputs and backend. Never repeat bootstrap from empty state for an existing project. For an older deployment, preserve its entire directory and establish which state is authoritative before changing anything.
 
 For a known migrated project in a fresh checkout, restore your ignored `terraform.tfvars` and dedicated profile, copy `backend.tf.example` to `backend.gcs.tf`, then run `python3 -m scripts.dev preflight && terraform -chdir="$boot" init -lockfile=readonly -backend-config="bucket=${bucket:?}"` with the verified bucket name. Check workspace, project and state inventory before planning. For partial applies or interrupted migration, preserve all copies and reconcile state with cloud inventory first.
 
-Reconnect only the layers that already exist. Check the expected state objects first. For GKE, run `python3 -m scripts.dev init foundation`, then `python3 -m scripts.dev init cluster`. With a live cluster, fetch credentials as in step 4 and run `python3 -m scripts.dev init platform`. For Cloud Run, use `python3 -m scripts.dev init cloud-run`. Inspect each root with `terraform -chdir=... state list` before teardown. Stop if a known resource is missing from state.
+Restore any custom `infra/live/dev/cluster/terraform.tfvars` before initializing the cluster. Reconnect only the layers that already exist. Check the expected state objects first. For GKE, run `python3 -m scripts.dev init foundation`, then `python3 -m scripts.dev init cluster`. With a live cluster, fetch credentials as in step 4 and run `python3 -m scripts.dev init platform`. For Cloud Run, use `python3 -m scripts.dev init cloud-run`. Inspect each root with `terraform -chdir=... state list` before teardown. Stop if a known resource is missing from state.
 
 For [ADC quota errors](https://docs.cloud.google.com/docs/authentication/troubleshoot-adc), use only an authorized quota project with `serviceusage.services.use`. Resolve missing permissions before retrying.
 

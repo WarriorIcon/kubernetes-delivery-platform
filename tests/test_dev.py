@@ -128,9 +128,8 @@ class OperatorTests(unittest.TestCase):
     @patch("scripts.dev.check_backend")
     @patch("scripts.dev.output")
     @patch("scripts.dev.subprocess.run")
-    @patch("scripts.dev.placement", return_value=GKE)
     @patch("scripts.dev.verify_target", return_value=SERVER)
-    def test_handoffs_exclude_billing(self, target, placement, run, output, check):
+    def test_handoffs_exclude_billing(self, target, run, output, check):
         email = "kdp-dev-gke-nodes@" + PROJECT + ".iam.gserviceaccount.com"
         output.side_effect = [email, ZONE, "kdp-dev"]
         kubeconfig = self.private / "kubeconfig"
@@ -138,7 +137,7 @@ class OperatorTests(unittest.TestCase):
         expected = {
             "foundation": {},
             "cloud-run": {},
-            "cluster": {"node_service_account": email, **GKE},
+            "cluster": {"node_service_account": email},
             "platform": {"zone": ZONE, "kubeconfig_path": str(kubeconfig), "cluster_server": SERVER},
         }
         for layer, extra in expected.items():
@@ -270,38 +269,39 @@ class OperatorTests(unittest.TestCase):
         identity.assert_not_called()
 
     @patch("scripts.dev.subprocess.check_output")
-    def test_placement_requires_only_validated_output_fields(self, command):
-        command.return_value = json.dumps(GKE)
-        self.assertEqual(dev.placement(self.run_dir), GKE)
-        command.assert_called_once_with(["terraform", "output", "-json", "gke"],
-                                        cwd=self.run_dir / "bootstrap/dev", text=True)
-        for invalid in ({}, {**GKE, "billing_account_id": "unexpected"}, {**GKE, "node_count": True}):
-            command.return_value = json.dumps(invalid)
-            with self.assertRaises(SystemExit):
-                dev.placement(self.run_dir)
+    def test_cluster_settings_resolved_by_terraform(self, console):
+        path = self.live / "cluster"
+        console.return_value = json.dumps(json.dumps(GKE))
+        self.assertEqual(dev.cluster_settings(path), GKE)
+        self.assertEqual(console.call_args.args[0], ["terraform", "console", "-no-color"])
+        self.assertEqual(console.call_args.kwargs["cwd"], path)
+        console.return_value = json.dumps(json.dumps({**GKE, "project_id": "unexpected"}))
+        with self.assertRaises(SystemExit):
+            dev.cluster_settings(path)
 
     @patch("scripts.dev.check_backend")
     @patch("scripts.dev.output", return_value="node-identity")
-    @patch("scripts.dev.placement", return_value=GKE)
     @patch("scripts.dev.subprocess.run")
-    def test_changed_placement_stops_resume_and_teardown(self, run, placement, output, check):
+    def test_cluster_overrides_and_legacy_handoff(self, run, output, check):
+        cluster = self.live / "cluster"
+        (cluster / "terraform.tfvars").write_text('zone = "us-central1-b"\n')
         dev.initialize(self.run_dir, "cluster", PROJECT, BUCKET)
         run.reset_mock()
-        path = self.live / "cluster/upstream.auto.tfvars.json"
-        before = path.read_bytes()
-        for change in ({"zone": "us-central1-a"}, {"node_count": 2}, {"machine_type": "e2-standard-2"}):
-            placement.return_value = {**GKE, **change}
-            for operation in (dev.initialize, dev.check_layer):
-                with self.subTest(change=change), self.assertRaises(SystemExit):
-                    operation(self.run_dir, "cluster", PROJECT, BUCKET)
-        self.assertEqual(path.read_bytes(), before)
+        generated = cluster / "upstream.auto.tfvars.json"
+        expected = {"project_id": PROJECT, "node_service_account": "node-identity"}
+        self.assertEqual(json.loads(generated.read_text()), expected)
+        legacy = json.dumps({**expected, **GKE})
+        generated.write_text(legacy)
+        for operation in (dev.initialize, dev.check_layer):
+            with self.assertRaises(SystemExit):
+                operation(self.run_dir, "cluster", PROJECT, BUCKET)
+        self.assertEqual(generated.read_text(), legacy)
         run.assert_not_called()
 
     @patch("scripts.dev.check_backend")
-    @patch("scripts.dev.placement", return_value=GKE)
     @patch("scripts.dev.output")
     @patch("scripts.dev.subprocess.run")
-    def test_remapped_context_blocks_platform_init_and_preflight(self, run, output, placement, backend):
+    def test_remapped_context_blocks_platform_init_and_preflight(self, run, output, backend):
         output.side_effect = [ZONE, "kdp-dev"] * 2
         (self.private / "kubeconfig").touch()
         view = {
@@ -316,11 +316,10 @@ class OperatorTests(unittest.TestCase):
         run.assert_not_called()
 
     @patch("scripts.dev.check_backend")
-    @patch("scripts.dev.placement", return_value=GKE)
     @patch("scripts.dev.output")
     @patch("scripts.dev.verify_target", return_value=SERVER)
     @patch("scripts.dev.subprocess.check_output")
-    def test_saved_plan_must_target_current_server(self, show, target, output, placement, backend):
+    def test_saved_plan_must_target_current_server(self, show, target, output, backend):
         output.side_effect = [ZONE, "kdp-dev"] * 3
         path = self.live / "platform"
         plan = "platform.tfplan"
@@ -341,13 +340,14 @@ class OperatorTests(unittest.TestCase):
             dev.check_layer(self.run_dir, "platform", PROJECT, BUCKET, plan)
 
     @patch("scripts.dev.check_backend")
-    @patch("scripts.dev.inputs", return_value={"project_id": PROJECT, "node_service_account": "worker", **GKE})
+    @patch("scripts.dev.cluster_settings", return_value=GKE)
+    @patch("scripts.dev.inputs", return_value={"project_id": PROJECT, "node_service_account": "worker"})
     @patch("scripts.dev.subprocess.check_output")
     @patch("scripts.dev.check_platform_retired", side_effect=SystemExit("platform remains"))
-    def test_saved_cluster_plan_checks_inputs_and_retirement(self, retired, show, inputs, backend):
+    def test_saved_cluster_plan_checks_inputs_and_retirement(self, retired, show, inputs, settings, backend):
         path = self.live / "cluster"
         (path / "upstream.auto.tfvars.json").write_text(json.dumps(inputs.return_value))
-        variables = {key: {"value": value} for key, value in inputs.return_value.items()}
+        variables = {key: {"value": value} for key, value in {**inputs.return_value, **GKE}.items()}
         for name, actions in (("cluster.tfplan", ["create"]), ("retire.tfplan", []),
                               ("cluster.tfplan", ["delete"]), ("cluster.tfplan", ["create", "delete"])):
             (path / name).touch()
@@ -362,10 +362,13 @@ class OperatorTests(unittest.TestCase):
                         dev.check_layer(self.run_dir, "cluster", PROJECT, BUCKET, name)
                     retired.assert_called_once_with(self.run_dir, BUCKET)
                     retired.reset_mock()
-        variables["zone"]["value"] = "us-central1-a"
-        show.return_value = json.dumps({"variables": variables})
-        with self.assertRaisesRegex(SystemExit, "saved plan"):
-            dev.check_layer(self.run_dir, "cluster", PROJECT, BUCKET, "retire.tfplan")
+        for key, other in (("zone", "us-central1-a"), ("machine_type", "e2-medium"), ("node_count", 2),
+                           ("project_id", "other-project"), ("node_service_account", "other-worker")):
+            changed = {**variables, key: {"value": other}}
+            show.return_value = json.dumps({"variables": changed})
+            for name in ("cluster.tfplan", "retire.tfplan"):
+                with self.subTest(key=key, name=name), self.assertRaisesRegex(SystemExit, "saved plan"):
+                    dev.check_layer(self.run_dir, "cluster", PROJECT, BUCKET, name)
         retired.assert_not_called()
 
     @patch("scripts.dev.check_backend")
@@ -425,11 +428,10 @@ class OperatorTests(unittest.TestCase):
             retired.reset_mock()
 
     @patch("scripts.dev.check_backend")
-    @patch("scripts.dev.placement", return_value=GKE)
     @patch("scripts.dev.verify_target", return_value=SERVER)
     @patch("scripts.dev.output")
     @patch("scripts.dev.subprocess.run")
-    def test_rebuild_requires_explicit_rebind(self, run, output, target, placement, check):
+    def test_rebuild_requires_explicit_rebind(self, run, output, target, check):
         output.side_effect = lambda path, key: {"location": ZONE, "cluster_name": "kdp-dev"}[key]
         dev.initialize(self.run_dir, "platform", PROJECT, BUCKET)
         platform = self.live / "platform"
