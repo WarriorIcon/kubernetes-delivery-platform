@@ -1,0 +1,119 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: lab-dev-db
+  labels:
+    app.kubernetes.io/managed-by: kdp-bootstrap
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+  namespace: lab-dev-db
+  labels:
+    app.kubernetes.io/managed-by: kdp-bootstrap
+spec:
+  serviceName: postgres
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: postgres
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: postgres
+    spec:
+      serviceAccountName: runtime
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: postgres
+          image: postgres:17-bookworm@sha256:839fbb5a4942a7758dd93e18b42ea5649807491a0545b5eeeb8f0b8bb11857a5
+          # Keep the image entrypoint so it initializes a fresh volume exactly once.
+          args:
+            - postgres
+            - -c
+            - ssl=on
+            - -c
+            - ssl_cert_file=/run/secrets/server.crt
+            - -c
+            - ssl_key_file=/run/secrets/server.key
+            - -c
+            - hba_file=/run/secrets/pg_hba.conf
+            # Failed CREATE ROLE statements can contain the application password.
+            - -c
+            - log_min_error_statement=panic
+          env:
+            # initdb needs an empty directory owned by postgres below the volume root.
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+            - name: POSTGRES_DB
+              value: url_shortener
+            - name: POSTGRES_PASSWORD_FILE
+              value: /run/secrets/postgres_password
+          ports:
+            - name: postgres
+              containerPort: 5432
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests: {cpu: 200m, memory: 256Mi}
+            limits: {cpu: "1", memory: 768Mi}
+          # The temporary server during initdb accepts only local socket connections.
+          startupProbe:
+            exec:
+              command: [pg_isready, -h, "127.0.0.1", -U, postgres, -d, url_shortener]
+            periodSeconds: 3
+            timeoutSeconds: 3
+            failureThreshold: 60
+          readinessProbe:
+            exec:
+              command: [pg_isready, -h, "127.0.0.1", -U, postgres, -d, url_shortener]
+            periodSeconds: 5
+            timeoutSeconds: 3
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/postgresql/data}
+            - {name: sockets, mountPath: /run/postgresql}
+            - {name: tmp, mountPath: /tmp}
+            - {name: server, mountPath: /run/secrets, readOnly: true}
+      volumes:
+        - name: sockets
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+        - name: server
+          secret:
+            secretName: postgres-server
+            # Root owns the key. PostgreSQL permits group read for its fsGroup.
+            defaultMode: 0440
+  # Default retention keeps data-postgres-0 when the StatefulSet is removed.
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        labels:
+          app.kubernetes.io/managed-by: kdp-bootstrap
+      spec:
+        storageClassName: standard-rwo
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 10Gi

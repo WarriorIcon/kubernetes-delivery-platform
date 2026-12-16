@@ -1,0 +1,15 @@
+# Argo stores cluster registrations as Secrets. No token or kubeconfig is supplied.
+# The controller uses its projected in-cluster service account and namespaced RBAC.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: kdp-in-cluster
+  namespace: argocd
+  labels:
+    argocd.argoproj.io/secret-type: cluster
+stringData:
+  name: in-cluster
+  server: https://kubernetes.default.svc
+  namespaces: lab-dev
+  clusterResources: "false"
+  config: "{}"

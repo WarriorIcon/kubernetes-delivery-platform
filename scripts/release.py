@@ -1,0 +1,216 @@
+"""Verify the public release and prepare private manifests for manual kubectl commands."""
+
+from hashlib import sha256
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import time
+from urllib.parse import urlencode
+
+import yaml
+
+
+DEFAULT_REPO = "https://github.com/WarriorIcon/kubernetes-delivery-platform.git"
+REPO = re.compile(r"https://github\.com/([A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99})\.git")
+DIGEST = r"sha256:[a-f0-9]{64}"
+IMAGE = re.compile(rf"ghcr\.io/([a-z0-9][a-z0-9-]*/go-url-shortener)@({DIGEST})")
+# Only query reviewed Git paths. Never derive request paths from the private filesystem.
+SOURCES = ("a/kustomization.yaml", "b/kustomization.yaml", "base/kustomization.yaml",
+           "base/deployment.yaml", "base/service.yaml")
+MANIFESTS = ("application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json")
+INDEXES = ("application/vnd.oci.image.index.v1+json", "application/vnd.docker.distribution.manifest.list.v2+json")
+
+
+def _get(host, path, **headers):
+    # HTTPSConnection never follows redirects or consults Docker and Git credentials.
+    for attempt in range(2):
+        connection = http.client.HTTPSConnection(host, timeout=10)
+        try:
+            connection.request("GET", path, headers=headers)
+            response = connection.getresponse()
+            if response.status == 200:
+                body = response.read(4_000_001)
+                if not body or len(body) > 4_000_000:
+                    raise ValueError
+                return body
+            if response.status not in (429, 500, 502, 503, 504):
+                raise ValueError
+        except (TimeoutError, ConnectionError):
+            pass
+        finally:
+            connection.close()
+        if attempt == 0:
+            time.sleep(1)
+    raise ValueError
+
+
+def _descriptor(value):
+    return (isinstance(value, dict) and isinstance(value.get("digest"), str)
+            and re.fullmatch(DIGEST, value["digest"]))
+
+
+def _verify_image(package, digest):
+    query = urlencode({"service": "ghcr.io", "scope": f"repository:{package}:pull"})
+    token = json.loads(_get("ghcr.io", "/token?" + query))["token"]
+    if not re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", token):
+        raise ValueError
+    body = _get("ghcr.io", f"/v2/{package}/manifests/{digest}",
+                Accept=", ".join(MANIFESTS + INDEXES), Authorization="Bearer " + token)
+    if "sha256:" + sha256(body).hexdigest() != digest:
+        raise ValueError
+    manifest = json.loads(body)
+    if not isinstance(manifest, dict) or manifest.get("schemaVersion") != 2:
+        raise ValueError
+    if manifest.get("mediaType") in INDEXES:
+        for entry in manifest.get("manifests", []):
+            if _descriptor(entry) and isinstance(entry.get("platform"), dict):
+                platform = entry["platform"]
+                if platform.get("os") == "linux" and platform.get("architecture") == "amd64":
+                    return
+    # Single-image manifests store the platform in the config blob. The publisher
+    # verifies Linux amd64 before pushing and tests the exact image by digest.
+    elif manifest.get("mediaType") in MANIFESTS and _descriptor(manifest.get("config")):
+        layers = manifest.get("layers")
+        if isinstance(layers, list) and layers and all(map(_descriptor, layers)):
+            return
+    raise ValueError
+
+
+def _read(path):
+    if path.resolve() != path.absolute() or not path.is_file():
+        raise ValueError
+    return path.read_bytes()
+
+
+def _binding(root, repo, image):
+    if not isinstance(repo, str) or not REPO.fullmatch(repo):
+        raise SystemExit("Use a public https://github.com/OWNER/REPOSITORY.git URL.")
+    if not isinstance(image, str) or not IMAGE.fullmatch(image):
+        raise SystemExit("Pin ghcr.io/OWNER/go-url-shortener by its lowercase sha256 digest.")
+    try:
+        revision = _read(root / "SOURCE_COMMIT").decode("ascii").removesuffix("\n")
+        if not re.fullmatch(r"[a-f0-9]{40}", revision):
+            raise ValueError
+    except (OSError, ValueError):
+        raise SystemExit("Verify the private SOURCE_COMMIT before preparing a release.") from None
+    return {"repo": repo, "image": image, "revision": revision}
+
+
+def load(root: Path):
+    """Read the private release lock without contacting the registry."""
+    path = root / "release.json"
+    try:
+        data = json.loads(_read(path))
+        if os.name == "posix" and stat.S_IMODE(path.stat().st_mode) != 0o600:
+            raise ValueError
+        if not isinstance(data, dict) or data != _binding(root, data["repo"], data["image"]):
+            raise ValueError
+        return data
+    except (OSError, ValueError, KeyError, RecursionError):
+        raise SystemExit("Missing or invalid private release.json. Check the reviewed revision and run make release-ready.") from None
+
+
+def prepare(root: Path, repo: str, image: str):
+    """Check anonymous access before exclusively creating the private release lock."""
+    data = _binding(root, repo, image)
+    path = root / "release.json"
+    if (path.exists() or path.is_symlink()) and load(root) != data:
+        raise SystemExit("This run is already bound to a different release.")
+    if "SSLKEYLOGFILE" in os.environ:
+        raise SystemExit("Disable TLS key logging before checking the release.")
+    public = REPO.fullmatch(repo)[1]
+    try:
+        for filename in SOURCES:
+            source = f"deploy/shortener/{filename}"
+            local = _read(root / source)
+            if _get("raw.githubusercontent.com", f"/{public}/{data['revision']}/{source}") != local:
+                raise ValueError
+    except (OSError, ValueError, http.client.HTTPException):
+        raise SystemExit("Could not match the public GitHub manifests to this private revision. Check publication and retry.") from None
+    try:
+        _verify_image(*IMAGE.fullmatch(image).groups())
+    except (OSError, ValueError, KeyError, TypeError, RecursionError, http.client.HTTPException):
+        raise SystemExit("Cannot verify the public GHCR manifest. Check visibility, digest and Linux amd64 support.") from None
+
+    if _binding(root, repo, image) != data:
+        raise SystemExit("The private revision changed during release verification.")
+    try:
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as stream:
+            json.dump(data, stream, indent=2)
+            stream.write("\n")
+    except FileExistsError:
+        if load(root) != data:
+            raise SystemExit("This run is already bound to a different release.")
+    except OSError:
+        raise SystemExit("Could not create the private release lock.") from None
+    return data
+
+
+def stage_argo(root, lock):
+    """Verify the upstream bytes and resolve the two local templates for release A."""
+    source = root / "deploy/argocd"
+    cache = root / "argo-install"
+    if cache.is_symlink():
+        raise SystemExit("Refusing a linked Argo CD directory.")
+    pins = yaml.safe_load(_read(source / "upstream.yaml"))
+    files = {}
+    for name, checksum in pins["sha256"].items():
+        path = cache / Path(name).name
+        url = f"/argoproj/argo-cd/{pins['version']}/manifests/{name}"
+        body = _read(path) if path.exists() else _get("raw.githubusercontent.com", url)
+        if sha256(body).hexdigest() != checksum:
+            raise SystemExit(f"Argo CD checksum failed for {name}.")
+        files[path.name] = body
+
+    project = yaml.safe_load(_read(source / "project.yaml"))
+    project["spec"]["sourceRepos"] = [lock["repo"]]
+    app = yaml.safe_load(_read(source / "application.yaml"))
+    owner = "kdp-bootstrap"
+    app["metadata"]["labels"] = {"app.kubernetes.io/managed-by": owner}
+    spec = app["spec"]
+    git = spec["source"]
+    git.update(repoURL=lock["repo"], targetRevision=lock["revision"], path="deploy/shortener/a")
+    git["kustomize"]["images"] = ["shortener.invalid/required-digest=" + lock["image"]]
+    for name, obj in (("project.yaml", project), ("application.yaml", app)):
+        files[name] = yaml.safe_dump(obj, sort_keys=False).encode()
+
+    # kubectl sends the tests and the single path change in one atomic JSON Patch.
+    for name, before, after in (("promote.yaml", "a", "b"), ("rollback.yaml", "b", "a")):
+        changes = [
+            {"op": "test", "path": "/metadata/labels/app.kubernetes.io~1managed-by", "value": owner},
+            {"op": "test", "path": "/spec/project", "value": spec["project"]},
+            {"op": "test", "path": "/spec/destination", "value": spec["destination"]},
+            {"op": "test", "path": "/spec/source", "value": {**git, "path": "deploy/shortener/" + before}},
+            {"op": "replace", "path": "/spec/source/path", "value": "deploy/shortener/" + after},
+        ]
+        files[name] = yaml.safe_dump(changes, sort_keys=False).encode()
+    files["SHA256SUMS"] = "".join(f"{sha256(body).hexdigest()}  {name}\n" for name, body in files.items()).encode()
+
+    # A rerun may complete interrupted preparation, but never overwrite an operator's changes.
+    cache.mkdir(mode=0o700, exist_ok=True)
+    for name, body in files.items():
+        path = cache / name
+        if path.exists():
+            if _read(path) != body:
+                raise SystemExit(f"Unexpected changes to {path}. Inspect before continuing.")
+        else:
+            with path.open("xb") as stream:
+                stream.write(body)
+    print("Inspect project.yaml, application.yaml, promote.yaml and rollback.yaml in", cache)
+    print('Run (cd "$run/argo-install" && sha256sum -c SHA256SUMS)')
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    root = Path.home() / ".local/share/kdp/dev/infra"
+    if Path(__file__).resolve() != root / "scripts/release.py":
+        raise SystemExit("Use make release-ready after make prepare-dev.")
+    lock = prepare(root, os.environ.get("GITOPS_REPO", DEFAULT_REPO), os.environ.get("IMAGE", ""))
+    try:
+        stage_argo(root, lock)
+    except (OSError, ValueError, KeyError, yaml.YAMLError, http.client.HTTPException):
+        raise SystemExit("Check the private Argo CD inputs and access to the upstream release.") from None
+    print("Verified", lock["repo"], lock["revision"], lock["image"])

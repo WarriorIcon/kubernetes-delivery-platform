@@ -1,53 +1,22 @@
-"""Prepare a private copy, connect its Terraform roots and retire disposable dev resources."""
+"""Initialize Terraform roots and verify private inputs before manual operations."""
 
 import argparse
 import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
+if __package__:
+    from .gke_target import verify_target
+    from .identity import verify_identity
+else:
+    from gke_target import verify_target
+    from identity import verify_identity
+
 LAYERS = ("foundation", "cluster", "platform", "cloud-run")
-ROOTS = ("bootstrap/dev",) + tuple(f"live/dev/{layer}" for layer in LAYERS)
-MODULES = ("project", "network", "gke-cluster", "kube-baseline", "cloud-run")
-
-
-def prepare(repo, destination):
-    """Copy only reviewed source. Never update an existing run in place."""
-    if destination.exists() or destination.is_symlink():
-        raise SystemExit("Private directory exists. Resume it or review the upgrade procedure.")
-    if any((p / ".git").exists() for p in destination.resolve().parents):
-        raise SystemExit("Choose a home directory outside Git.")
-    previous = destination.parent / "bootstrap"
-    if (previous / "backend.tf").exists() or any(previous.glob("*.tfstate*")) or any(previous.glob("*.tfplan")):
-        raise SystemExit("An older bootstrap exists. Inspect its state before preparing another copy.")
-    source = repo / "infra"
-    destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=destination.parent) as tmp:
-        root = Path(tmp) / "infra"
-        for rel in ROOTS:
-            src, dst = source / rel, root / rel
-            dst.mkdir(parents=True)
-            for file in [*src.glob("*.tf"), src / ".terraform.lock.hcl"]:
-                if file.is_symlink() or file.name.endswith("override.tf"):
-                    raise SystemExit("Refusing a symlink or override in " + rel)
-                shutil.copyfile(file, dst / file.name)
-        for module in MODULES:
-            dst = root / "modules" / module
-            dst.mkdir(parents=True)
-            for file in (source / "modules" / module).glob("*.tf"):
-                if file.is_symlink() or file.name.endswith("override.tf"):
-                    raise SystemExit("Unexpected module input in " + module)
-                shutil.copyfile(file, dst / file.name)
-        bootstrap = root / "bootstrap/dev"
-        (bootstrap / "backend.tf").rename(bootstrap / "backend.tf.pending")
-        shutil.copyfile(source / "bootstrap/dev/terraform.tfvars.example", bootstrap / "terraform.tfvars")
-        shutil.copyfile(repo / "scripts/dev.py", root / "dev.py")
-        root.rename(destination)
-    print("Private source ready. Edit", destination / "bootstrap/dev/terraform.tfvars")
 
 
 def output(path, key):
@@ -56,11 +25,23 @@ def output(path, key):
     ).strip()
 
 
-def check_backend(path, bucket, prefix):
+def backend_config(path):
     # Inspect only Terraform's backend metadata, never print its contents.
     backend = json.loads((path / ".terraform/terraform.tfstate").read_text())["backend"]
     config = backend["config"]
-    if (backend["type"], config["bucket"], config["prefix"]) != ("gcs", bucket, prefix):
+    if backend["type"] != "gcs" or not re.fullmatch(r"tfstate-dev-[a-f0-9]{24}", config.get("bucket") or ""):
+        raise SystemExit("Expected the dev GCS backend.")
+    if any(config.get(key) for key in (
+        "credentials", "access_token", "impersonate_service_account", "storage_custom_endpoint",
+        "encryption_key", "kms_encryption_key",
+    )):
+        raise SystemExit("Unexpected GCS backend override.")
+    return config
+
+
+def check_backend(path, bucket, prefix):
+    config = backend_config(path)
+    if (config["bucket"], config["prefix"]) != (bucket, prefix):
         raise SystemExit("Unexpected backend for " + prefix)
     if subprocess.check_output(["terraform", "workspace", "show"], cwd=path, text=True).strip() != "default":
         raise SystemExit("Expected the default workspace in " + prefix)
@@ -71,8 +52,13 @@ def check_environment(private):
     # endpoint redirects and Terraform debug logs before reading private state.
     prefixes = (
         "TF_CLI_ARGS", "TF_VAR_", "TF_LOG", "KUBE_", "GOOGLE_BACKEND_", "CLOUDSDK_AUTH_",
+        "CLOUDSDK_API_ENDPOINT_OVERRIDES_", "TF_REATTACH_PROVIDERS",
     )
     overrides = {
+        "STORAGE_EMULATOR_HOST", "GOOGLE_ENCRYPTION_KEY", "GOOGLE_KMS_ENCRYPTION_KEY",
+        "CLOUDSDK_CORE_LOG_HTTP", "CLOUDSDK_CORE_ACCOUNT", "CLOUDSDK_ACTIVE_CONFIG_NAME",
+        "CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE", "CLOUDSDK_BILLING_QUOTA_PROJECT",
+        "GOOGLE_CLOUD_QUOTA_PROJECT", "SSLKEYLOGFILE", "TF_CLI_CONFIG_FILE",
         "TF_WORKSPACE", "TF_DATA_DIR", "GOOGLE_CREDENTIALS", "GOOGLE_OAUTH_ACCESS_TOKEN",
         "GOOGLE_CLOUD_KEYFILE_JSON", "GCLOUD_KEYFILE_JSON", "GOOGLE_IMPERSONATE_SERVICE_ACCOUNT",
     }
@@ -89,20 +75,52 @@ def check_environment(private):
     if (
         os.environ.get("CLOUDSDK_CONFIG") != str(config)
         or os.environ.get("GOOGLE_APPLICATION_CREDENTIALS") != str(adc)
-        or config.is_symlink()
+        or os.environ.get("KUBECONFIG", str(private / "kubeconfig")) != str(private / "kubeconfig")
+        or config.resolve() != config
         or adc.is_symlink()
         or not adc.is_file()
         or adc.stat().st_size == 0
     ):
         raise SystemExit("Restore the private gcloud configuration and ADC from the dev guide.")
 
+    try:
+        credentials = json.loads(adc.read_text())
+        if not isinstance(credentials, dict) or credentials.get("type") != "authorized_user":
+            raise ValueError
+    except (OSError, ValueError):
+        raise SystemExit("Use the dedicated user ADC created by the dev login.") from None
 
-def check_inputs(path):
-    """Only the generated handoff can supply automatic inputs in a live root."""
+
+def preflight(root):
+    """Check before bootstrap too. No Terraform workspace or state is required."""
+    check_environment(root.parent)
+    bootstrap = root / "bootstrap/dev"
+    check_inputs(bootstrap, "terraform.tfvars")
+    if (bootstrap / ".terraform/terraform.tfstate").exists():
+        config = backend_config(bootstrap)
+        if config.get("prefix") != "dev/bootstrap":
+            raise SystemExit("Expected the dev bootstrap prefix.")
+    return verify_identity()
+
+
+def check_inputs(path, allowed="upstream.auto.tfvars.json"):
+    """Reject automatic inputs other than the one file designated for each root."""
     for pattern in ("terraform.tfvars", "terraform.tfvars.json", "*.auto.tfvars", "*.auto.tfvars.json"):
         for file in path.glob(pattern):
-            if file.is_symlink() or file.name != "upstream.auto.tfvars.json":
+            if file.is_symlink() or file.name != allowed:
                 raise SystemExit("Unexpected automatic variable file in " + path.name)
+
+
+def placement(root):
+    """Only forward the three validated GKE settings from bootstrap."""
+    values = json.loads(subprocess.check_output(
+        ["terraform", "output", "-json", "gke"], cwd=root / "bootstrap/dev", text=True
+    ))
+    if (not isinstance(values, dict) or set(values) != {"zone", "machine_type", "node_count"}
+            or not isinstance(values["zone"], str) or not isinstance(values["machine_type"], str)
+            or type(values["node_count"]) is not int):
+        raise SystemExit("Unexpected GKE settings. Check the bootstrap outputs.")
+    return values
 
 
 def inputs(root, layer, project, bucket):
@@ -111,14 +129,18 @@ def inputs(root, layer, project, bucket):
     if layer == "cluster":
         previous = root / "live/dev/foundation"
         check_backend(previous, bucket, "dev/foundation")
+        values.update(placement(root))
         values["node_service_account"] = output(previous, "node_service_account")
     if layer == "platform":
         previous = root / "live/dev/cluster"
         check_backend(previous, bucket, "dev/cluster")
         values["zone"] = output(previous, "location")
+        if values["zone"] != placement(root)["zone"]:
+            raise SystemExit("The cluster location differs from bootstrap.")
         values["kubeconfig_path"] = str(root.parent / "kubeconfig")
-        if not Path(values["kubeconfig_path"]).is_file():
-            raise SystemExit("Fetch credentials for the dev cluster first.")
+        values["cluster_server"] = verify_target(
+            values["kubeconfig_path"], project, values["zone"], output(previous, "cluster_name")
+        )
     return values
 
 
@@ -139,61 +161,151 @@ def initialize(root, layer, project, bucket):
     print("Ready for a manual plan in", path)
 
 
-def down_gke(root, project, bucket):
-    """Retire the Kubernetes baseline and GKE cluster only, one interactive plan at a time."""
-    if not sys.stdin.isatty():
-        raise SystemExit("Teardown requires an interactive terminal.")
-    live = root / "live/dev"
-    for layer in ("platform", "cluster"):
-        path = live / layer
-        check_inputs(path)
-        check_backend(path, bucket, "dev/" + layer)
-        if json.loads((path / "upstream.auto.tfvars.json").read_text()) != inputs(root, layer, project, bucket):
-            raise SystemExit("Review the private inputs in " + layer)
-    zone = output(live / "cluster", "location")
-    context = "gke_" + project + "_" + zone + "_kdp-dev"
-    if output(live / "cluster", "cluster_name") != "kdp-dev" or output(live / "platform", "context") != context:
-        raise SystemExit("Platform context does not match the cluster.")
-    print("Retiring dev platform and cluster only:", context)
-    print("Cloud Run has independent state and remains untouched.")
-    print("First retire GitOps workloads and check persistent disks and external services.")
-    if input("Confirm both checks by typing the dev project ID: ") != project:
-        raise SystemExit("Cancelled.")
-    for layer in ("platform", "cluster"):
-        # Terraform displays its plan and requires fresh approval for each state.
-        subprocess.run(["terraform", "destroy"], cwd=live / layer, check=True)
+def check_layer(root, layer, project, bucket, plan=None):
+    """Recheck the generated inputs and their sources before using a saved plan."""
+    path = root / "live/dev" / layer
+    check_inputs(path)
+    check_backend(path, bucket, "dev/" + layer)
+    expected = inputs(root, layer, project, bucket)
+    if json.loads((path / "upstream.auto.tfvars.json").read_text()) != expected:
+        raise SystemExit("Review the private inputs in " + layer)
+    if plan:
+        # Saved plans embed their own provider inputs. Never print or persist plan JSON.
+        if (path / plan).is_symlink() or not (path / plan).is_file():
+            raise SystemExit(f"Expected the reviewed plan in the private {layer} root.")
+        saved = json.loads(subprocess.check_output(
+            ["terraform", "show", "-json", plan], cwd=path, text=True, stderr=subprocess.DEVNULL
+        ))
+        if any(saved["variables"][key]["value"] != value for key, value in expected.items()):
+            raise SystemExit(f"The saved plan targets a different {layer}. Review and re-plan.")
+        # Ordinary plans can also replace the cluster or a namespace.
+        target = {"cluster": "google_container_cluster", "platform": "kubernetes_namespace_v1"}[layer]
+        if plan == "retire.tfplan" or any(
+            change["type"] == target and "delete" in change["change"]["actions"]
+            for change in saved.get("resource_changes", [])
+        ):
+            if layer == "cluster":
+                check_platform_retired(root, bucket)
+            else:
+                check_retirement(root)
+
+
+def check_platform_retired(root, bucket):
+    """Require empty platform state or evidence the platform was never initialized."""
+    path = root / "live/dev/platform"
+    if not path.is_dir() or path.resolve() != path:
+        raise SystemExit("Expected the private platform root.")
+    check_inputs(path)
+    if any(p.name == ".terraform" or ".tfstate" in p.name or ".tfplan" in p.name
+           or ".tfvars" in p.name for p in path.iterdir()):
+        check_backend(path, bucket, "dev/platform")
+        require_empty_platform(path, bucket)
+        return
+
+    # Only an untouched root can skip the state read. Never infer absence from a failed lookup.
+    prefix = f"gs://{bucket}/dev/"
+    try:
+        listing = subprocess.check_output(
+            ["gcloud", "storage", "ls", prefix], text=True, stderr=subprocess.DEVNULL, timeout=30
+        )
+        entries = {line.rstrip("/") for line in listing.splitlines() if line}
+        required = {prefix + "bootstrap", prefix + "cluster"}
+        if required <= entries <= {prefix + layer for layer in ("bootstrap", "foundation", "cluster", "cloud-run")}:
+            return
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    raise SystemExit("Cannot verify an unused platform prefix. Inspect the GCS inventory.")
+
+
+def require_empty_platform(path, bucket):
+    # Require existing remote state before opening it. Never treat a missing object as empty.
+    try:
+        subprocess.run([
+            "gcloud", "storage", "objects", "describe", f"gs://{bucket}/dev/platform/default.tfstate"
+        ], check=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+        # Check even deposed instances. Keep raw state in memory and out of diagnostics.
+        state = json.loads(subprocess.check_output(
+            ["terraform", "state", "pull"], cwd=path, stderr=subprocess.DEVNULL, timeout=60
+        ))
+        if not isinstance(state, dict) or not state.get("lineage") or state.get("resources") != []:
+            raise ValueError
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise SystemExit("Expected an existing, readable and empty platform state.") from None
+
+
+def refresh_platform(root, project, bucket):
+    """Rebind only the endpoint after retiring and rebuilding the same dev cluster."""
+    path = root / "live/dev/platform"
+    check_inputs(path)
+    check_backend(path, bucket, "dev/platform")
+    generated = path / "upstream.auto.tfvars.json"
+    before = generated.read_bytes()
+    old = json.loads(before)
+    current = inputs(root, "platform", project, bucket)
+    if (not isinstance(old, dict) or not old.get("cluster_server")
+            or {**old, "cluster_server": current["cluster_server"]} != current):
+        raise SystemExit("Only the server may change when rebuilding the same dev cluster.")
+    if old == current:
+        raise SystemExit("The endpoint is unchanged. Use init platform.")
+    require_empty_platform(path, bucket)
+
+    with TemporaryDirectory(dir=path) as tmp:
+        replacement = Path(tmp) / generated.name
+        replacement.write_text(json.dumps(current, indent=2) + "\n")
+        replacement.chmod(0o600)
+        if generated.is_symlink() or generated.read_bytes() != before:
+            raise SystemExit("The private platform inputs changed during verification.")
+        replacement.replace(generated)
+    print("Updated only the platform endpoint. Run init platform and review a fresh plan.")
+
+
+def check_retirement(root):
+    # Import only on teardown so preflight still works before Kubernetes exists.
+    from scripts.cluster_client import Client
+    from scripts.retire import assert_retired
+    assert_retired(Client(root))
 
 
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("prepare", "init", "down-gke"))
+    parser.add_argument("action", choices=("preflight", "init", "refresh-platform"))
     parser.add_argument("layer", nargs="?", choices=LAYERS)
+    parser.add_argument("--plan", choices=("cluster.tfplan", "platform.tfplan", "retire.tfplan"))
     args = parser.parse_args()
-    if (args.action == "init") != bool(args.layer):
-        parser.error("Only init takes a layer, and it requires one.")
+    if args.plan and (args.action != "preflight" or args.layer not in ("cluster", "platform")
+                      or args.plan not in (f"{args.layer}.tfplan", "retire.tfplan")):
+        parser.error("--plan requires preflight cluster or platform and the matching plan name.")
+    if args.action == "init" and not args.layer:
+        parser.error("init requires a layer.")
+    if args.action == "refresh-platform" and args.layer:
+        parser.error(f"{args.action} takes no layer.")
     root = Path.home() / ".local/share/kdp/dev/infra"
     here = Path(__file__).resolve().parent
-    if args.action == "prepare":
-        prepare(here.parent, root)
-        return
-    if here != root.resolve():
+    if here != root or root.resolve() != root:
         raise SystemExit("Run the reviewed dev.py from the private copy.")
-    check_environment(root.parent)
+    account = preflight(root)
+    if args.action == "preflight" and not args.layer:
+        print("Verified gcloud and ADC user:", account)
+        return
     bootstrap = root / "bootstrap/dev"
     project = output(bootstrap, "project_id")
     bucket = output(bootstrap, "state_bucket")
-    if not project or not re.fullmatch(r"tfstate-dev-[a-f0-9]{24}", bucket):
+    if (not re.fullmatch(r"[a-z][a-z0-9-]{4,28}[a-z0-9]", project)
+            or not re.fullmatch(r"tfstate-dev-[a-f0-9]{24}", bucket)):
         raise SystemExit("Unexpected bootstrap outputs.")
     check_backend(bootstrap, bucket, "dev/bootstrap")
     if args.action == "init":
         initialize(root, args.layer, project, bucket)
+    elif args.action == "preflight":
+        check_layer(root, args.layer, project, bucket, args.plan)
+        print("Verified user, project and layer:", account, project, args.layer)
     else:
-        down_gke(root, project, bucket)
+        refresh_platform(root, project, bucket)
 
 
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, subprocess.CalledProcessError, ValueError, KeyError) as exc:
-        sys.exit("Stopped. Review the current root before retrying. " + str(exc))
+    except (OSError, subprocess.CalledProcessError, ValueError, KeyError):
+        sys.exit("Stopped. Check the current root, backend and private inputs before retrying.")

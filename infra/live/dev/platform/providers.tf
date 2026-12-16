@@ -4,6 +4,8 @@ locals {
 }
 
 provider "kubernetes" {
+  # Pin the endpoint verified against GKE even if the named context changes.
+  host           = var.cluster_server
   config_path    = var.kubeconfig_path
   config_context = local.context
 }

@@ -58,6 +58,15 @@ run "bootstrap" {
   command = plan
 
   assert {
+    condition = output.gke == {
+      zone         = "us-central1-a"
+      machine_type = "e2-standard-2"
+      node_count   = 2
+    }
+    error_message = "Omitting gke must preserve the cluster defaults and expose only worker placement and size."
+  }
+
+  assert {
     condition = local.labels == {
       application = "kubernetes-delivery-platform"
       environment = "dev"
@@ -108,6 +117,70 @@ run "bootstrap" {
     )
     error_message = "The budget must use only the dev project number, requested amount and three actual-spend alerts."
   }
+}
+
+run "gke_zone_only" {
+  command = plan
+  variables {
+    gke = { zone = "us-central1-b" }
+  }
+
+  assert {
+    condition = output.gke == {
+      zone         = "us-central1-b"
+      machine_type = "e2-standard-2"
+      node_count   = 2
+    }
+    error_message = "A private zone override must retain the default worker size and count."
+  }
+}
+
+run "custom_gke_workers" {
+  command = plan
+  variables {
+    gke = {
+      zone         = "us-east1-b"
+      machine_type = "e2-medium"
+      node_count   = 3
+    }
+  }
+
+  assert {
+    condition     = output.gke == var.gke && google_storage_bucket.state.location == "US-CENTRAL1"
+    error_message = "Changing GKE placement must preserve the state bucket location."
+  }
+}
+
+run "reject_gke_region" {
+  command = plan
+  variables {
+    gke = { zone = "us-central1" }
+  }
+  expect_failures = [var.gke]
+}
+
+run "reject_unsupported_gke_machine_type" {
+  command = plan
+  variables {
+    gke = { machine_type = "e2-standard-8" }
+  }
+  expect_failures = [var.gke]
+}
+
+run "reject_oversized_gke_pool" {
+  command = plan
+  variables {
+    gke = { node_count = 4 }
+  }
+  expect_failures = [var.gke]
+}
+
+run "reject_undersized_gke_shared_core_pool" {
+  command = plan
+  variables {
+    gke = { machine_type = "e2-medium" }
+  }
+  expect_failures = [var.gke]
 }
 
 run "reject_bad_project_id" {

@@ -52,6 +52,7 @@ override.tf.json
 gcloud/
 credentials.db*
 access_tokens.db*
+key.json
 credentials.json
 service-account.json
 service-account-*.json
@@ -61,3 +62,12 @@ application_default_credentials.json
 gha-creds-*.json
 crash.log
 crash.*.log
+
+# Private delivery inputs, generated credentials and evidence
+release.json
+app_password
+postgres_password
+server.crt
+ca.crt
+probe-*-*-*-*-*
+SOURCE_COMMIT

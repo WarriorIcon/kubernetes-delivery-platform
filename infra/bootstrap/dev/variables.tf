@@ -56,3 +56,34 @@ variable "monthly_budget" {
     error_message = "Choose a positive whole number of currency units."
   }
 }
+
+variable "gke" {
+  description = "Optional placement and worker sizing for the separate dev cluster root."
+  type = object({
+    zone         = optional(string, "us-central1-a")
+    machine_type = optional(string, "e2-standard-2")
+    node_count   = optional(number, 2)
+  })
+  default  = {}
+  nullable = false
+
+  validation {
+    condition     = can(regex("^[a-z]+-[a-z]+[0-9]+-[a-z]$", var.gke.zone))
+    error_message = "Use a single GCP zone such as us-central1-a."
+  }
+
+  validation {
+    condition     = contains(["e2-medium", "e2-standard-2", "e2-standard-4"], var.gke.machine_type)
+    error_message = "Choose e2-medium, e2-standard-2 or e2-standard-4 for dev workers."
+  }
+
+  validation {
+    condition     = contains([1, 2, 3], var.gke.node_count)
+    error_message = "Dev permits one to three workers."
+  }
+
+  validation {
+    condition     = var.gke.machine_type != "e2-medium" || var.gke.node_count == 3
+    error_message = "Use three e2-medium workers for network policy or choose an e2-standard size."
+  }
+}

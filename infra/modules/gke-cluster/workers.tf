@@ -26,13 +26,13 @@ resource "google_container_node_pool" "workers" {
     # IAM on the dedicated worker account limits the permissions of this scope.
     oauth_scopes = ["https://www.googleapis.com/auth/cloud-platform"]
 
+    metadata = {
+      disable-legacy-endpoints = "true"
+    }
+
     boot_disk {
       disk_type = "pd-balanced"
       size_gb   = 30
-    }
-
-    metadata = {
-      disable-legacy-endpoints = "true"
     }
 
     workload_metadata_config {

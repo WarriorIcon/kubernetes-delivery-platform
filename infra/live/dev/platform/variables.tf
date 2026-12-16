@@ -21,6 +21,21 @@ variable "zone" {
   }
 }
 
+variable "cluster_server" {
+  description = "HTTPS DNS endpoint verified against the dev cluster by the platform preflight."
+  type        = string
+  nullable    = false
+
+  validation {
+    # Match the preflight's DNS limits of 253 characters per host and 63 per label.
+    condition = (
+      length(var.cluster_server) <= length("https://") + 253 &&
+      can(regex("^https://([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?[.])+gke[.]goog$", var.cluster_server))
+    )
+    error_message = "Use the verified HTTPS GKE DNS endpoint without a port, path or query."
+  }
+}
+
 variable "kubeconfig_path" {
   description = "Absolute Linux path to a private kubeconfig generated for the dev cluster."
   type        = string

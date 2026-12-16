@@ -1,0 +1,40 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: probe
+  labels:
+    app.kubernetes.io/name: probe
+spec:
+  serviceAccountName: runtime
+  automountServiceAccountToken: false
+  terminationGracePeriodSeconds: 5
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: probe
+      image: python:3.13-alpine@sha256:8451adc2cf05f2fb0c76ef80e3a9f9b6866b1d20137f6d39e9dc955c41cb7f56
+      command: ["python3", "-c", "import signal; signal.pause()"]
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]
+      resources:
+        requests:
+          cpu: 50m
+          memory: 48Mi
+        limits:
+          cpu: 200m
+          memory: 96Mi
+      volumeMounts:
+        - name: client
+          mountPath: /probe
+          readOnly: true
+  volumes:
+    - name: client
+      configMap:
+        name: probe-client

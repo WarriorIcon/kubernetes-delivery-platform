@@ -8,22 +8,15 @@ resource "google_container_cluster" "this" {
   # Skip the temporary default pool. workers.tf owns the only node pool.
   initial_node_count = 0
 
-  release_channel {
-    channel = local.channel
-  }
-
-  lifecycle {
-    precondition {
-      condition     = local.supports_empty_cluster
-      error_message = "The ${var.zone} REGULAR default (${local.default_version}) must be at least 1.36.4-gke.1469000 to skip the default node pool."
-    }
-  }
-
   network               = var.network.network_id
   subnetwork            = var.network.subnetwork_id
   networking_mode       = "VPC_NATIVE"
   datapath_provider     = "ADVANCED_DATAPATH"
   enable_shielded_nodes = true
+
+  release_channel {
+    channel = local.channel
+  }
 
   ip_allocation_policy {
     cluster_secondary_range_name  = var.network.pods_range
@@ -60,6 +53,13 @@ resource "google_container_cluster" "this" {
     http_load_balancing {
       # Leave public ingress provisioning outside the baseline.
       disabled = true
+    }
+  }
+
+  lifecycle {
+    precondition {
+      condition     = local.supports_empty_cluster
+      error_message = "The ${var.zone} REGULAR default (${local.default_version}) must be at least 1.36.4-gke.1469000 to skip the default node pool."
     }
   }
 }
