@@ -1,58 +1,58 @@
 # Kubernetes Delivery Platform
 
-Provision Google Kubernetes Engine (GKE) with Terraform and deliver a Go service through Argo CD. The demo changes which destinations a URL shortener accepts, then rolls back while a client checks the same PostgreSQL-backed link and measures failures and p95 latency.
+**Provision Google Cloud infrastructure with Terraform and deliver applications through Argo CD.** The default is a regional GKE Autopilot cluster with private nodes. Start with a stateless HTTP service or deploy a Go API backed by PostgreSQL. A separate Cloud Run path exercises traffic splitting without a cluster.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    TF["Terraform<br/>Project · IAM · GCS state"] --> GKE["GKE<br/>Autopilot or Standard"]
+    TF --> Run["Cloud Run<br/>Traffic splitting"]
+    GKE -->|Helm| CD["Argo CD"]
+    Git["Reviewed Git commit"] -->|Helm or Kustomize| CD
+    CD -->|Reconcile| App["Deployment<br/>Service · HPA"]
+    Registry["Container registry"] -->|Image digest| App
+```
+
+| Design decision | Operational effect |
+| --- | --- |
+| [Separate Terraform roots](infra/live/dev/) | Retire compute while keeping the project, IAM and versioned state bucket. |
+| [Scoped delivery](deploy/argocd/) | Argo CD manages Deployments, Services and horizontal autoscalers in one workload namespace. The database runs separately. |
+| [No cloud identity in CI](.github/workflows/validate.yml) | GitHub Actions validates the platform. An operator reviews plans and approves changes locally. |
 
 ## Quick start
 
-Preview the rollout locally with Git, GNU Make and kubectl on Linux or WSL. No account or cluster required.
+On Linux or WSL, use Git, Bash and GNU Make. Choose a local preview. None requires cloud credentials, billing or a cluster.
 
 ```bash
 git clone https://github.com/WarriorIcon/kubernetes-delivery-platform.git
 cd kubernetes-delivery-platform
-make preview
 ```
 
-The diff shows two changes in the pod template, a release label and an allowlist. [Release B](deploy/shortener/b/) adds `https://example.org` to the allowed destinations. Returning to [A](deploy/shortener/a/) removes it. The preview renders YAML. The live test checks these HTTP responses.
+| Preview | Command | What to look for |
+| --- | --- | --- |
+| Stateless app · Helm | `helm template http-service deploy/http-service -n lab-dev` | A restricted Deployment, internal Service and CPU autoscaler |
+| Stateful example · kubectl | `make preview` | The API release label and destination allowlist change while the image stays fixed |
+| Infrastructure · Terraform 1.11–1.x | `make preview-bootstrap` | Six creates with mock providers and sample inputs |
 
-| Request | A | B | Restored A |
-| --- | --- | --- | --- |
-| Create a link to example.org | 422 | 201 | 422 |
-| Follow the original example.com link | 307 | 307 | 307 |
+The infrastructure preview downloads providers. Use `make chart-check` to verify the pinned Argo CD chart and rendered permissions. With the [GKE tools installed](docs/google-cloud.md#choose-a-target), run `make check` for the script tests and all five Terraform roots.
 
-### Preview the infrastructure
+## Deploy on Google Cloud
 
-With Terraform 1.11–1.x installed, run `make preview-bootstrap`. It prints a six-resource plan using synthetic inputs and mocked Google providers. Provider downloads require network access. No credentials, billing account or GCS bucket are needed.
+[Start or resume a project](docs/google-cloud.md) and choose **one** path. Budget alerts do not cap spending. Set a teardown time before provisioning.
 
-## Run on Google Cloud
-
-1. **Verify the release.** Run `make release-ready` from the published commit. It checks the public manifests, [GHCR image](https://github.com/WarriorIcon/go-url-shortener/pkgs/container/go-url-shortener) and the rendered Helm chart before you pay for compute.
-2. **[Provision GKE](docs/google-cloud.md).** Edit one ignored `terraform.tfvars` in this checkout. Review each Terraform plan before applying it.
-3. **[Deploy, promote and roll back](docs/delivery.md).** Install Argo CD with Helm via `make argo-install`. Change the Application's overlay with kubectl and watch the probe.
-4. **[Retire compute](docs/google-cloud.md#retire-dev-compute).** Reserve time for cleanup. Budget alerts do not cap charges. The project, budget, foundation and state bucket remain.
-
-**Tools for GKE.** Bash, Python 3.10+, PyYAML, OpenSSL, Helm 4, Terraform 1.11–1.x, Google Cloud CLI, the [GKE auth plugin](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/cluster-access-for-kubectl) and kubectl 1.36. Use `make check` for the local tests and `make chart-check` to inspect the pinned chart without a cluster.
-
-## How delivery works
-
-```mermaid
-flowchart LR
-    App["Go URL Shortener"] -->|GitHub Actions| Image["GHCR"]
-    Git["Platform commit"] -->|Kustomize overlay| CD["Argo CD on GKE"]
-    CD -->|Deployment and Service| API["Two API pods"]
-    Image -->|Pinned digest| API
-    API -->|TLS| DB["PostgreSQL · 10 GiB claim"]
-    Probe["In-cluster probe"] -->|Service DNS| API
-```
-
-The [app repository](https://github.com/WarriorIcon/go-url-shortener) builds the image. The [Argo CD Application](deploy/argocd/application.yaml) pins a platform commit and image digest for both releases. Kubernetes rolls the new configuration with one surge pod and zero planned unavailable replicas. This single-zone example has one database replica. [Verification status](docs/delivery.md#verification-record) covers what has been tested.
-
-| Where to look | What it controls |
+| Target | Release and rollback |
 | --- | --- |
-| [Bootstrap](infra/bootstrap/dev/) | Project, billing, budget and versioned GCS state bucket |
-| [Dev infrastructure](infra/live/dev/) | Separate state for foundation, [GKE and networking](infra/live/dev/cluster/), cluster policies and Cloud Run |
-| [Argo CD](deploy/argocd/) | Helm values, namespace permissions, AppProject and Application |
-| [Workload](deploy/shortener/) | Kustomize base and release overlays |
+| [HTTP starter on GKE](docs/delivery.md#http-service) | Use a Helm chart to switch between two image digests. Adapt [values.yaml](deploy/http-service/values.yaml) and [release-b.yaml](deploy/http-service/release-b.yaml) for your service. |
+| [Go API on GKE](docs/delivery.md#go-url-shortener) | Switch Kustomize overlays and verify that an existing PostgreSQL link still works. The [app repository](https://github.com/WarriorIcon/go-url-shortener) publishes the image to GHCR. |
+| [Cloud Run](docs/cloud-run.md) | Shift 10%, 50% and 100% of traffic to a new revision of Google's `hello-app`, then return to the original revision. |
 
-GitHub Actions validates this repository without Google Cloud access. The operator authenticates locally. Keep plans, state and personal inputs out of Git.
+[Cluster modes and scaling](infra/live/dev/cluster/) · [Argo CD dashboard](docs/delivery.md#watch-in-the-dashboard) · [Retire compute](docs/google-cloud.md#retire-dev-compute)
 
-**Other paths** · [Cloud Run traffic splitting with hello-app](docs/cloud-run.md) · [Local kind cluster](docs/local-cluster.md) · [Calico policies](docs/network-policy.md) · [Local results](docs/results.md)
+## Verification and next steps
+
+- **Live** — Created the dev project, three API registrations, budget and state bucket. Migrated Terraform state to GCS and verified a clean plan. The [public GHCR check](https://github.com/WarriorIcon/go-url-shortener/actions/runs/49844142004) passed.
+- **Local** — [Calico isolation on kind](docs/results.md), Terraform plans with synthetic inputs, Helm rendering, Kustomize diffs and guarded release changes.
+- **Next** — [Verify both GKE rollouts](docs/delivery.md#verification-record) and Cloud Run, measure failures and latency under load, and confirm teardown against cloud inventory.
+
+This starter targets a dedicated dev project. The default Services are internal. A regional control plane does not make the single PostgreSQL instance highly available. Before using client data, design the access boundary, backup and restore process, workload identity, monitoring and capacity limits for that service.

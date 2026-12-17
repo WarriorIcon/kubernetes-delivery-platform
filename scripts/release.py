@@ -21,7 +21,9 @@ DIGEST = r"sha256:[a-f0-9]{64}"
 IMAGE = re.compile(rf"ghcr\.io/([a-z0-9][a-z0-9-]*/go-url-shortener)@({DIGEST})")
 # Only query reviewed Git paths. Never derive request paths from the private filesystem.
 SOURCES = ("a/kustomization.yaml", "b/kustomization.yaml", "base/kustomization.yaml",
-           "base/deployment.yaml", "base/service.yaml")
+           "base/deployment.yaml", "base/hpa.yaml", "base/service.yaml")
+HTTP_SOURCES = ("Chart.yaml", "values.yaml", "values.schema.json", "release-b.yaml",
+                "templates/deployment.yaml", "templates/service.yaml", "templates/hpa.yaml")
 MANIFESTS = ("application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json")
 INDEXES = ("application/vnd.oci.image.index.v1+json", "application/vnd.docker.distribution.manifest.list.v2+json")
 
@@ -101,10 +103,12 @@ def _runtime():
     return directory
 
 
-def _binding(root, repo, image):
+def _binding(root, repo, image, workload="url-shortener"):
     if not isinstance(repo, str) or not REPO.fullmatch(repo):
         raise SystemExit("Use a public https://github.com/OWNER/REPOSITORY.git URL.")
-    if not isinstance(image, str) or not IMAGE.fullmatch(image):
+    if workload not in ("url-shortener", "http-service"):
+        raise SystemExit("Choose WORKLOAD=url-shortener or WORKLOAD=http-service.")
+    if workload == "url-shortener" and (not isinstance(image, str) or not IMAGE.fullmatch(image)):
         raise SystemExit("Pin ghcr.io/OWNER/go-url-shortener by its lowercase sha256 digest.")
     try:
         revision = subprocess.check_output(
@@ -115,6 +119,9 @@ def _binding(root, repo, image):
             raise ValueError
     except (OSError, ValueError, subprocess.CalledProcessError):
         raise SystemExit("Run make release-ready from a Git checkout with a published commit.") from None
+    if workload == "http-service":
+        # Both digests live in the chart at this commit. No shortener or GHCR dependency.
+        return {"repo": repo, "workload": workload, "revision": revision}
     return {"repo": repo, "image": image, "revision": revision}
 
 
@@ -125,16 +132,17 @@ def load(root: Path):
         data = json.loads(_read(path))
         if os.name == "posix" and stat.S_IMODE(path.stat().st_mode) != 0o600:
             raise ValueError
-        if not isinstance(data, dict) or data != _binding(root, data["repo"], data["image"]):
+        if not isinstance(data, dict) or data != _binding(
+                root, data["repo"], data.get("image"), data.get("workload", "url-shortener")):
             raise ValueError
         return data
     except (OSError, ValueError, KeyError, RecursionError):
         raise SystemExit("Missing or invalid private release.json. Check the reviewed revision and run make release-ready.") from None
 
 
-def prepare(root: Path, repo: str, image: str):
+def prepare(root: Path, repo: str, image: str, workload="url-shortener"):
     """Check anonymous access before exclusively creating the private release lock."""
-    data = _binding(root, repo, image)
+    data = _binding(root, repo, image, workload)
     path = _runtime() / "release.json"
     if (path.exists() or path.is_symlink()) and load(root) != data:
         raise SystemExit("This run is already bound to a different release.")
@@ -142,19 +150,21 @@ def prepare(root: Path, repo: str, image: str):
         raise SystemExit("Disable TLS key logging before checking the release.")
     public = REPO.fullmatch(repo)[1]
     try:
-        for filename in SOURCES:
-            source = f"deploy/shortener/{filename}"
+        folder, sources = ("http-service", HTTP_SOURCES) if workload == "http-service" else ("shortener", SOURCES)
+        for filename in sources:
+            source = f"deploy/{folder}/{filename}"
             local = _read(root.parent / source)
             if _get("raw.githubusercontent.com", f"/{public}/{data['revision']}/{source}") != local:
                 raise ValueError
     except (OSError, ValueError, http.client.HTTPException):
-        raise SystemExit("Check that deploy/shortener matches the published GitHub commit at HEAD.") from None
+        raise SystemExit("Check that the workload matches the published GitHub commit at HEAD.") from None
     try:
-        _verify_image(*IMAGE.fullmatch(image).groups())
+        if workload == "url-shortener":
+            _verify_image(*IMAGE.fullmatch(image).groups())
     except (OSError, ValueError, KeyError, TypeError, RecursionError, http.client.HTTPException):
         raise SystemExit("Cannot verify the public GHCR manifest. Check visibility, digest and Linux amd64 support.") from None
 
-    if _binding(root, repo, image) != data:
+    if _binding(root, repo, image, workload) != data:
         raise SystemExit("HEAD changed during release verification. Review the new commit and retry.")
     try:
         with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as stream:
@@ -188,24 +198,33 @@ def stage_argo(root, lock, *, check=False):
 
     project = yaml.safe_load(_read(source / "project.yaml"))
     project["spec"]["sourceRepos"] = [lock["repo"]]
-    app = yaml.safe_load(_read(source / "application.yaml"))
+    http_service = lock.get("workload") == "http-service"
+    template = "http-application.yaml" if http_service else "application.yaml"
+    app = yaml.safe_load(_read(source / template))
     owner = "kdp-bootstrap"
     app["metadata"]["labels"] = {"app.kubernetes.io/managed-by": owner}
     spec = app["spec"]
     git = spec["source"]
-    git.update(repoURL=lock["repo"], targetRevision=lock["revision"], path="deploy/shortener/a")
-    git["kustomize"]["images"] = ["shortener.invalid/required-digest=" + lock["image"]]
+    git.update(repoURL=lock["repo"], targetRevision=lock["revision"])
+    if http_service:
+        field = "/spec/source/helm/valueFiles"
+        choices = {"a": ["values.yaml"], "b": ["release-b.yaml"]}
+    else:
+        git["kustomize"]["images"] = ["shortener.invalid/required-digest=" + lock["image"]]
+        field = "/spec/source/path"
+        choices = {"a": "deploy/shortener/a", "b": "deploy/shortener/b"}
     for name, obj in (("project.yaml", project), ("application.yaml", app)):
         files[name] = yaml.safe_dump(obj, sort_keys=False).encode()
 
-    # kubectl sends the tests and the single path change in one atomic JSON Patch.
+    # kubectl sends the tests and a single release change in one atomic JSON Patch.
     for name, before, after in (("promote.yaml", "a", "b"), ("rollback.yaml", "b", "a")):
+        expected = {**git, "helm": {"valueFiles": choices[before]}} if http_service else {**git, "path": choices[before]}
         changes = [
             {"op": "test", "path": "/metadata/labels/app.kubernetes.io~1managed-by", "value": owner},
             {"op": "test", "path": "/spec/project", "value": spec["project"]},
             {"op": "test", "path": "/spec/destination", "value": spec["destination"]},
-            {"op": "test", "path": "/spec/source", "value": {**git, "path": "deploy/shortener/" + before}},
-            {"op": "replace", "path": "/spec/source/path", "value": "deploy/shortener/" + after},
+            {"op": "test", "path": "/spec/source", "value": expected},
+            {"op": "replace", "path": field, "value": choices[after]},
         ]
         files[name] = yaml.safe_dump(changes, sort_keys=False).encode()
     files["SHA256SUMS"] = "".join(f"{sha256(body).hexdigest()}  {name}\n" for name, body in files.items()).encode()
@@ -239,9 +258,16 @@ if __name__ == "__main__":
     )
     if changed.returncode or changed.stdout:
         sys.exit("Use infra/ and deploy/ from the reviewed public commit. Check git status.")
-    lock = load(root) if check else prepare(root, os.environ.get("GITOPS_REPO", DEFAULT_REPO), os.environ.get("IMAGE", ""))
+    lock = load(root) if check else prepare(
+        root, os.environ.get("GITOPS_REPO", DEFAULT_REPO), os.environ.get("IMAGE", ""),
+        os.environ.get("WORKLOAD", "url-shortener"),
+    )
     try:
         stage_argo(root, lock, check=check)
     except (OSError, ValueError, KeyError, yaml.YAMLError, http.client.HTTPException):
         raise SystemExit("Check the private Argo CD inputs and access to the upstream release.") from None
-    print("Verified", lock["repo"], lock["revision"], lock["image"])
+    workload = lock.get("workload", "url-shortener")
+    if check:
+        print(workload)
+    else:
+        print("Verified", lock["repo"], lock["revision"], lock.get("image", workload))

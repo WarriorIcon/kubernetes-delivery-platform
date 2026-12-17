@@ -32,6 +32,7 @@ run "reject_undersized_shared_core_pool" {
   command = plan
 
   variables {
+    mode         = "standard"
     machine_type = "e2-medium"
     node_count   = 2
   }
@@ -54,23 +55,78 @@ run "dev_defaults" {
   assert {
     condition = (
       output.cluster_name == "kdp-dev" &&
-      output.location == "us-central1-a" &&
-      var.machine_type == "e2-standard-2" &&
-      var.node_count == 2
+      output.mode == "autopilot" &&
+      output.location == "us-central1" &&
+      local.region == output.location
     )
-    error_message = "Dev must default to a single zone with two workers."
+    error_message = "Dev defaults to a regional Autopilot cluster and a network in the same region."
   }
 }
 
-run "zone_only_keeps_worker_defaults" {
+run "autopilot_region" {
   command = plan
 
   variables {
+    region = "us-east1"
+  }
+
+  assert {
+    condition     = output.location == "us-east1" && local.region == "us-east1"
+    error_message = "Autopilot placement follows the chosen region."
+  }
+}
+
+run "reject_unknown_mode" {
+  command = plan
+  variables {
+    mode = "automatic"
+  }
+  expect_failures = [var.mode]
+}
+
+run "reject_autopilot_zone" {
+  command = plan
+  variables {
+    zone = "us-central1-b"
+  }
+  expect_failures = [var.zone]
+}
+
+run "reject_zone_as_region" {
+  command = plan
+  variables {
+    region = "us-central1-a"
+  }
+  expect_failures = [var.region]
+}
+
+run "reject_autopilot_worker_count" {
+  command = plan
+  variables {
+    node_count = 3
+  }
+  expect_failures = [var.node_count]
+}
+
+run "reject_autopilot_machine_type" {
+  command = plan
+  variables {
+    machine_type = "e2-standard-4"
+  }
+  expect_failures = [var.machine_type]
+}
+
+run "standard_zone_keeps_worker_defaults" {
+  command = plan
+
+  variables {
+    mode = "standard"
     zone = "us-east1-b"
   }
 
   assert {
     condition = (
+      output.mode == "standard" &&
       output.location == "us-east1-b" &&
       local.region == "us-east1" &&
       var.machine_type == "e2-standard-2" &&
@@ -80,10 +136,20 @@ run "zone_only_keeps_worker_defaults" {
   }
 }
 
-run "reject_region" {
+run "reject_standard_region_override" {
+  command = plan
+  variables {
+    mode   = "standard"
+    region = "us-east1"
+  }
+  expect_failures = [var.region]
+}
+
+run "reject_region_as_zone" {
   command = plan
 
   variables {
+    mode = "standard"
     zone = "us-central1"
   }
 
@@ -94,15 +160,17 @@ run "reject_unsupported_machine_type" {
   command = plan
 
   variables {
+    mode         = "standard"
     machine_type = "e2-standard-8"
   }
 
   expect_failures = [var.machine_type]
 }
 
-run "private_gke_placement" {
+run "standard_custom_pool" {
   command = plan
   variables {
+    mode         = "standard"
     zone         = "us-central1-b"
     machine_type = "e2-medium"
     node_count   = 3
@@ -147,23 +215,68 @@ run "network" {
   }
 }
 
-run "cluster_and_workers" {
+run "autopilot_cluster" {
   command = plan
   module {
     source = "../../../modules/gke-cluster"
   }
 
   variables {
-    name         = "kdp-dev"
-    zone         = "us-central1-a"
-    network      = run.network.gke
-    node_count   = 2
-    machine_type = "e2-standard-2"
+    name     = "kdp-dev"
+    location = "us-central1"
+    network  = run.network.gke
+  }
+
+  assert {
+    condition = (
+      google_container_cluster.this.enable_autopilot &&
+      google_container_cluster.this.location == "us-central1" &&
+      google_container_cluster.this.release_channel[0].channel == "REGULAR" &&
+      google_container_cluster.this.cluster_autoscaling[0].auto_provisioning_defaults[0].service_account == var.node_service_account &&
+      length(google_container_node_pool.workers) == 0 &&
+      length(data.google_container_engine_versions.zone) == 0
+    )
+    error_message = "GKE must provision regional Autopilot nodes using the dedicated account without any Standard pool or version lookup."
   }
 
   assert {
     condition = (
       google_container_cluster.this.deletion_protection &&
+      google_container_cluster.this.network == var.network.network_id &&
+      google_container_cluster.this.subnetwork == var.network.subnetwork_id &&
+      google_container_cluster.this.networking_mode == "VPC_NATIVE" &&
+      google_container_cluster.this.ip_allocation_policy[0].cluster_secondary_range_name == var.network.pods_range &&
+      google_container_cluster.this.ip_allocation_policy[0].services_secondary_range_name == var.network.services_range &&
+      google_container_cluster.this.private_cluster_config[0].enable_private_nodes &&
+      google_container_cluster.this.private_cluster_config[0].master_ipv4_cidr_block == var.network.control_plane_cidr &&
+      google_container_cluster.this.control_plane_endpoints_config[0].dns_endpoint_config[0].allow_external_traffic &&
+      !google_container_cluster.this.control_plane_endpoints_config[0].ip_endpoints_config[0].enabled &&
+      !google_container_cluster.this.control_plane_endpoints_config[0].dns_endpoint_config[0].enable_k8s_tokens_via_dns &&
+      !google_container_cluster.this.control_plane_endpoints_config[0].dns_endpoint_config[0].enable_k8s_certs_via_dns
+    )
+    error_message = "Keep deletion protection, reserved ranges, private nodes and IAM-only DNS access on Autopilot."
+  }
+}
+
+run "standard_cluster_and_workers" {
+  command = plan
+  module {
+    source = "../../../modules/gke-cluster"
+  }
+
+  variables {
+    mode        = "standard"
+    name        = "kdp-dev"
+    location    = "us-central1-a"
+    network     = run.network.gke
+    worker_pool = { node_count = 3, machine_type = "e2-standard-4" }
+  }
+
+  assert {
+    condition = (
+      google_container_cluster.this.deletion_protection &&
+      !google_container_cluster.this.enable_autopilot &&
+      length(google_container_node_pool.workers) == 1 &&
       google_container_cluster.this.initial_node_count == 0 &&
       google_container_cluster.this.private_cluster_config[0].enable_private_nodes &&
       google_container_cluster.this.control_plane_endpoints_config[0].dns_endpoint_config[0].allow_external_traffic &&
@@ -188,22 +301,22 @@ run "cluster_and_workers" {
   assert {
     condition = (
       google_container_cluster.this.workload_identity_config[0].workload_pool == "${var.project_id}.svc.id.goog" &&
-      google_container_node_pool.workers.node_config[0].service_account == var.node_service_account &&
-      google_container_node_pool.workers.node_config[0].workload_metadata_config[0].mode == "GKE_METADATA" &&
-      google_container_node_pool.workers.node_config[0].shielded_instance_config[0].enable_secure_boot
+      google_container_node_pool.workers[0].node_config[0].service_account == var.node_service_account &&
+      google_container_node_pool.workers[0].node_config[0].workload_metadata_config[0].mode == "GKE_METADATA" &&
+      google_container_node_pool.workers[0].node_config[0].shielded_instance_config[0].enable_secure_boot
     )
     error_message = "Keep workload identity separate from the hardened worker identity."
   }
 
   assert {
     condition = (
-      google_container_node_pool.workers.node_count == var.node_count &&
-      google_container_node_pool.workers.node_config[0].machine_type == var.machine_type &&
-      google_container_node_pool.workers.location == var.zone &&
-      google_container_node_pool.workers.management[0].auto_repair &&
-      google_container_node_pool.workers.management[0].auto_upgrade &&
-      google_container_node_pool.workers.upgrade_settings[0].max_surge == 1 &&
-      google_container_node_pool.workers.upgrade_settings[0].max_unavailable == 0
+      google_container_node_pool.workers[0].node_count == var.worker_pool.node_count &&
+      google_container_node_pool.workers[0].node_config[0].machine_type == var.worker_pool.machine_type &&
+      google_container_node_pool.workers[0].location == var.location &&
+      google_container_node_pool.workers[0].management[0].auto_repair &&
+      google_container_node_pool.workers[0].management[0].auto_upgrade &&
+      google_container_node_pool.workers[0].upgrade_settings[0].max_surge == 1 &&
+      google_container_node_pool.workers[0].upgrade_settings[0].max_unavailable == 0
     )
     error_message = "Managed worker upgrades should add one surge worker with zero unavailability."
   }
@@ -216,11 +329,11 @@ run "reject_old_control_plane" {
   }
 
   variables {
-    name         = "kdp-dev"
-    zone         = "us-central1-a"
-    network      = run.network.gke
-    node_count   = 2
-    machine_type = "e2-standard-2"
+    mode        = "standard"
+    name        = "kdp-dev"
+    location    = "us-central1-a"
+    network     = run.network.gke
+    worker_pool = { node_count = 2, machine_type = "e2-standard-2" }
   }
 
   override_data {
@@ -243,6 +356,7 @@ run "reject_cross_project_identity" {
 run "reject_oversized_pool" {
   command = plan
   variables {
+    mode       = "standard"
     node_count = 4
   }
   expect_failures = [var.node_count]

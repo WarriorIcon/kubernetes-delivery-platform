@@ -1,10 +1,10 @@
 locals {
-  # Leave room for an API rollout and a client, plus the database and schema job.
+  # Allow three API pods, surge, draining pods and the probe, including GKE request adjustments.
   quotas = {
     lab-dev = {
-      pods        = 6
-      cpu         = "1"
-      memory      = "1Gi"
+      pods        = 8
+      cpu         = "2"
+      memory      = "4Gi"
       storage_gib = 0
     }
     lab-dev-db = {

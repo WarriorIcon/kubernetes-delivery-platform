@@ -4,6 +4,11 @@ output "cluster_name" {
 }
 
 output "location" {
-  description = "Zonal location to pass to get-credentials."
+  description = "Autopilot region or Standard zone for get-credentials --location."
   value       = module.gke.location
+}
+
+output "mode" {
+  description = "GKE operating mode, autopilot or standard."
+  value       = module.gke.mode
 }

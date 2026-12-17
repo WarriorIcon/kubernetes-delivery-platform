@@ -51,7 +51,7 @@ class GkeTargetTests(unittest.TestCase):
         ])
         self.assertEqual(second.args[0], [
             "gcloud", "container", "clusters", "describe", NAME,
-            f"--project={PROJECT}", f"--zone={ZONE}",
+            f"--project={PROJECT}", f"--location={ZONE}",
             "--format=value(controlPlaneEndpointsConfig.dnsEndpointConfig.endpoint)",
         ])
         for invocation in (first, second):
@@ -59,6 +59,17 @@ class GkeTargetTests(unittest.TestCase):
         # The same name can identify a replacement cluster on the next operation.
         with self.assertRaisesRegex(SystemExit, "differs"):
             self.verify("replacement.us-central1-b.gke.goog")
+
+    def test_regional_context_is_bound_to_gke_location(self):
+        self.config["contexts"][1]["name"] = f"gke_{PROJECT}_us-central1_{NAME}"
+        host = "gke-example.us-central1.gke.goog"
+        self.config["clusters"][1]["cluster"]["server"] = "https://" + host
+        self.read.side_effect = [json.dumps(self.config), host]
+        self.assertEqual(verify_target(self.path, PROJECT, "us-central1", NAME), "https://" + host)
+        self.assertIn("--location=us-central1", self.read.call_args.args[0])
+        for invalid in ("us-central1/a", "", "us-central1--a", "us-central1-a-"):
+            with self.assertRaises(SystemExit):
+                verify_target(self.path, PROJECT, invalid, NAME)
 
     def test_reject_remapped_context_even_when_its_name_matches(self):
         self.config["contexts"][1]["context"]["cluster"] = "unrelated"

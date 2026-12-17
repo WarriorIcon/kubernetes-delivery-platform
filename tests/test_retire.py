@@ -26,12 +26,12 @@ class TargetTests(unittest.TestCase):
         path = self.root / "live/dev/platform"
         path.mkdir(parents=True)
         cfg = {"kubeconfig_path": "/private/kubeconfig", "project_id": "example-dev",
-               "zone": "us-central1-b", "cluster_server": "https://example.gke.goog"}
+               "location": "us-central1", "cluster_server": "https://example.gke.goog"}
         (path / "upstream.auto.tfvars.json").write_text(json.dumps(cfg))
         Client(self.root)("create", "-f", "-", stdin="private payload")
         command = run.call_args.args[0]
         self.assertEqual(command[:4], ["kubectl", "--kubeconfig=/private/kubeconfig",
-                                       "--context=gke_example-dev_us-central1-b_kdp-dev",
+                                       "--context=gke_example-dev_us-central1_kdp-dev",
                                        "--server=https://example.gke.goog"])
         self.assertNotIn("private payload", command)
         self.assertEqual(run.call_args.kwargs["stderr"], subprocess.DEVNULL)
@@ -39,6 +39,7 @@ class TargetTests(unittest.TestCase):
 class Cluster:
     def __init__(self):
         self.crd = True
+        self.vpa = None
         self.application = {
             "metadata": {"name": "url-shortener", "namespace": "argocd", "labels": {r.OWNER: r.MANAGER}},
             "spec": {"project": "delivery"},
@@ -55,6 +56,7 @@ class Cluster:
         self.owners = {(ns, name): owner for ns, name, owner in r.WORKLOADS + r.SECRETS}
         self.tracking = {
             "service/url-shortener": "url-shortener:/Service:lab-dev/url-shortener",
+            "hpa/url-shortener": "url-shortener:autoscaling/HorizontalPodAutoscaler:lab-dev/url-shortener",
             "deployment/url-shortener": "url-shortener:apps/Deployment:lab-dev/url-shortener",
         }
         self.inventory = {r.APP: [], r.DB: []}
@@ -62,6 +64,10 @@ class Cluster:
         self.changes = []
 
     def __call__(self, *args, stdin=None):
+        if args[:2] == ("get", "crd/" + r.VPA):
+            return "" if self.vpa is None else "crd/installed"
+        if args[:4] == ("-n", r.APP, "get", r.VPA) or args[:4] == ("-n", r.DB, "get", r.VPA):
+            return self.vpa
         if args[:2] == ("get", "crd/" + r.ARGO):
             return "crd/installed" if self.crd else ""
         if args[:2] == ("get", "pv"):
@@ -78,7 +84,7 @@ class Cluster:
         if action == "delete":
             if "--wait=true" not in options:
                 raise AssertionError("Expected blocking deletes.")
-            if resource == APPLICATION:
+            if resource in (APPLICATION, r.ARGO + "/http-service"):
                 if "--cascade=orphan" not in options:
                     raise AssertionError("Detach first.")
                 self.application = None
@@ -130,6 +136,34 @@ class RetirementTests(unittest.TestCase):
         self.assertEqual(self.kube.changes, expected)
         r.assert_retired(self.kube)
 
+    def test_optional_vpa_must_be_retired_explicitly(self):
+        self.kube.vpa = "vpa/url-shortener"
+        with self.assertRaisesRegex(SystemExit, "VPA"):
+            r.retire(self.kube, PROJECT)
+        with self.assertRaisesRegex(SystemExit, "VPA"):
+            r.assert_retired(self.kube)
+        self.assertFalse(self.kube.changes)
+        self.kube.vpa = ""
+        r.retire(self.kube, PROJECT)
+
+    def test_http_retirement_only_touches_the_three_owned_resources(self):
+        with self.assertRaisesRegex(SystemExit, "ownership"):
+            r.retire(self.kube, PROJECT, "http-service")
+        self.assertFalse(self.kube.changes)
+        self.kube.application["metadata"]["name"] = "http-service"
+        with self.assertRaisesRegex(SystemExit, "PersistentVolumeClaim"):
+            r.retire(self.kube, PROJECT, "http-service")
+        self.assertFalse(self.kube.changes)
+        self.kube.claim = self.kube.volume = None
+        self.kube.owners = {(ns, resource): owner
+                            for ns, resource, owner in r.managed_resources("http-service")}
+        self.kube.tracking = {k.replace("url-shortener", "http-service"): v.replace("url-shortener", "http-service")
+                              for k, v in self.kube.tracking.items()}
+        r.retire(self.kube, PROJECT, "http-service")
+        self.assertEqual(self.kube.changes, [r.ARGO + "/http-service", "hpa/http-service",
+                                             "deployment/http-service", "service/http-service"])
+        r.assert_retired(self.kube)
+
     def test_orphaned_service_needs_our_exact_tracking_id(self):
         for value in ("", "another:/Service:lab-dev/url-shortener", "url-shortener:/Service:elsewhere/url-shortener"):
             cluster = Cluster()
@@ -158,6 +192,7 @@ class RetirementTests(unittest.TestCase):
             lambda c: c.volume["spec"]["claimRef"].update(uid="previous"),
             lambda c: c.volume["metadata"].update(name="other"),
             lambda c: c.claim["metadata"].update(labels={}),
+            lambda c: c.tracking.update({"hpa/url-shortener": "other"}),
             lambda c: c.owners.update({(r.APP, "deployment/url-shortener"): "other"}),
             lambda c: c.owners.update({(r.DB, "secret/postgres-server"): "other"}),
         ):
@@ -198,7 +233,7 @@ class RetirementTests(unittest.TestCase):
         pod = {"kind": "Pod", "metadata": {"name": "old"}, "status": {"phase": "Succeeded"}}
         self.kube.inventory[r.APP] = [pod]
         r.assert_retired(self.kube)
-        for kind in ("Pod", "Deployment", "Service", "Job", "ReplicaSet", "StatefulSet", "CronJob"):
+        for kind in ("HorizontalPodAutoscaler", "Pod", "Deployment", "Service", "Job", "ReplicaSet", "StatefulSet", "CronJob"):
             self.kube.inventory[r.DB] = [{"kind": kind, "metadata": {"name": "other"}}]
             with self.subTest(kind=kind), self.assertRaisesRegex(SystemExit, "other"):
                 r.assert_retired(self.kube)

@@ -1,5 +1,6 @@
 .DEFAULT_GOAL := help
 SHELL := /bin/bash
+WORKLOAD ?= url-shortener
 IMAGE ?= ghcr.io/warrioricon/go-url-shortener@sha256:c52f9f1033bce4909d54e00aca6febc44824c6580b975ee12f000d44833ad40e
 GITOPS_REPO ?= https://github.com/WarriorIcon/kubernetes-delivery-platform.git
 PYTHON ?= python3
@@ -70,7 +71,7 @@ help:
 	  'make chart-template  Render the pinned Argo CD chart locally' \
 	  'make chart-check     Verify Helm images, permissions and Services' \
 	  'make argo-install    Install Argo CD on the verified GKE dev cluster' \
-	  'make release-ready   Verify GitHub and GHCR and render the pinned Argo CD release' \
+	  'make release-ready   Prepare the pinned release (or add WORKLOAD=http-service)' \
 	  'See docs/delivery.md for kubectl and docs/google-cloud.md for Terraform.'
 
 check: validate validate-terraform
@@ -83,6 +84,9 @@ preview:
 	  diff -u --label release-a --label release-b "$$tmp/a" "$$tmp/b" || test $$? -eq 1
 	@echo 'B allows example.org. Rolling back to A removes it. No cluster was contacted.'
 
-export GITOPS_REPO IMAGE
+export GITOPS_REPO IMAGE WORKLOAD
 release-ready: chart-check
+	@if [[ "$$WORKLOAD" == http-service ]]; then \
+	  helm lint deploy/http-service && helm lint deploy/http-service -f deploy/http-service/release-b.yaml || exit 1; \
+	fi
 	@$(PYTHON) -B scripts/release.py

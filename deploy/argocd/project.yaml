@@ -4,7 +4,7 @@ metadata:
   name: delivery
   namespace: argocd
 spec:
-  description: Shortener API on this cluster
+  description: One reviewed workload in the dev application namespace
   # The operator substitutes the reviewed repository, including for public forks.
   sourceRepos:
     - https://github.com/WarriorIcon/kubernetes-delivery-platform.git
@@ -19,3 +19,5 @@ spec:
       kind: Deployment
     - group: ""
       kind: Service
+    - group: autoscaling
+      kind: HorizontalPodAutoscaler

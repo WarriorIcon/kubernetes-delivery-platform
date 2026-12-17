@@ -1,10 +1,11 @@
-# Manage workers separately so pool changes can leave the control plane intact.
+# Manage Standard workers separately so pool changes can leave the control plane intact.
 resource "google_container_node_pool" "workers" {
+  count      = local.autopilot ? 0 : 1
   project    = var.project_id
   name       = "workers"
-  location   = var.zone
+  location   = var.location
   cluster    = google_container_cluster.this.name
-  node_count = var.node_count
+  node_count = var.worker_pool.node_count
 
   management {
     auto_repair  = true
@@ -19,7 +20,7 @@ resource "google_container_node_pool" "workers" {
   }
 
   node_config {
-    machine_type    = var.machine_type
+    machine_type    = var.worker_pool.machine_type
     image_type      = "COS_CONTAINERD"
     service_account = var.node_service_account
 

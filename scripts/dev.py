@@ -188,14 +188,15 @@ def check_inputs(path, allowed="upstream.auto.tfvars.json"):
 
 def cluster_settings(path):
     """Ask Terraform to resolve cluster defaults and any local overrides."""
-    expression = "jsonencode({ zone = var.zone, machine_type = var.machine_type, node_count = var.node_count })"
+    keys = ("mode", "region", "zone", "machine_type", "node_count")
+    expression = "jsonencode({ " + ", ".join(f"{key} = var.{key}" for key in keys) + " })"
     encoded = subprocess.check_output(
         ["terraform", "console", "-no-color"], input=expression + "\n", cwd=path, text=True,
         stderr=subprocess.DEVNULL, timeout=60,
     )
     # The console prints the JSON string in quotes.
     settings = json.loads(json.loads(encoded))
-    if not isinstance(settings, dict) or set(settings) != {"zone", "machine_type", "node_count"}:
+    if not isinstance(settings, dict) or set(settings) != set(keys):
         raise SystemExit("Check the current cluster settings before applying the saved plan.")
     return settings
 
@@ -210,10 +211,10 @@ def inputs(root, layer, project, bucket):
     if layer == "platform":
         previous = root / "live/dev/cluster"
         check_backend(previous, bucket, "dev/cluster")
-        values["zone"] = output(previous, "location")
+        values["location"] = output(previous, "location")
         values["kubeconfig_path"] = str(PRIVATE / "kubeconfig")
         values["cluster_server"] = verify_target(
-            values["kubeconfig_path"], project, values["zone"], output(previous, "cluster_name")
+            values["kubeconfig_path"], project, values["location"], output(previous, "cluster_name")
         )
     return values
 
@@ -310,8 +311,8 @@ def require_empty_platform(path, bucket):
         raise SystemExit("Expected an existing, readable and empty platform state.") from None
 
 
-def refresh_platform(root, project, bucket):
-    """Rebind only the endpoint after retiring and rebuilding the same dev cluster."""
+def refresh_platform(root, project, bucket, previous_location=None):
+    """Rebind an empty platform after a same-project rebuild."""
     path = root / "live/dev/platform"
     check_inputs(path)
     check_backend(path, bucket, "dev/platform")
@@ -319,9 +320,18 @@ def refresh_platform(root, project, bucket):
     before = generated.read_bytes()
     old = json.loads(before)
     current = inputs(root, "platform", project, bucket)
-    if (not isinstance(old, dict) or not old.get("cluster_server")
-            or {**old, "cluster_server": current["cluster_server"]} != current):
-        raise SystemExit("Only the server may change when rebuilding the same dev cluster.")
+    if not isinstance(old, dict) or not old.get("cluster_server"):
+        raise SystemExit("Expected the original platform inputs.")
+    # A location change needs explicit confirmation of the previous target.
+    expected = {**current, "cluster_server": old["cluster_server"]}
+    if previous_location is not None:
+        if not re.fullmatch(r"[a-z]+-[a-z]+[0-9]+(?:-[a-z])?", previous_location):
+            raise SystemExit("Expected a previous GKE region or zone.")
+        expected["location"] = previous_location
+        if "zone" in old:
+            expected["zone"] = expected.pop("location")
+    if old != expected:
+        raise SystemExit("Check project, private kubeconfig and previous location before rebinding.")
     if old == current:
         raise SystemExit("The endpoint is unchanged. Use init platform.")
     require_empty_platform(path, bucket)
@@ -333,7 +343,7 @@ def refresh_platform(root, project, bucket):
         if generated.is_symlink() or generated.read_bytes() != before:
             raise SystemExit("The private platform inputs changed during verification.")
         replacement.replace(generated)
-    print("Updated only the platform endpoint. Run init platform and review a fresh plan.")
+    print("Updated the verified platform target. Run init platform and review a fresh plan.")
 
 
 def check_retirement(root):
@@ -349,7 +359,10 @@ def main():
     parser.add_argument("action", choices=("preflight", "init", "refresh-platform"))
     parser.add_argument("layer", nargs="?", choices=LAYERS)
     parser.add_argument("--plan", choices=("cluster.tfplan", "platform.tfplan", "retire.tfplan"))
+    parser.add_argument("--previous-location", help="Confirm the previous region or zone after retirement.")
     args = parser.parse_args()
+    if args.previous_location is not None and args.action != "refresh-platform":
+        parser.error("--previous-location requires refresh-platform.")
     if args.plan and (args.action != "preflight" or args.layer not in ("cluster", "platform")
                       or args.plan not in (f"{args.layer}.tfplan", "retire.tfplan")):
         parser.error("--plan requires preflight cluster or platform and the matching plan name.")
@@ -376,7 +389,7 @@ def main():
         check_layer(root, args.layer, project, bucket, args.plan)
         print("Verified user, project and layer:", account, project, args.layer)
     else:
-        refresh_platform(root, project, bucket)
+        refresh_platform(root, project, bucket, args.previous_location)
 
 
 if __name__ == "__main__":

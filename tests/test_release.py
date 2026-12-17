@@ -138,6 +138,38 @@ class ReleaseTests(unittest.TestCase):
             release.stage_argo(self.root, self.expected)
         self.assertFalse(cache.exists())
 
+    def test_stateless_chart_uses_git_values_with_no_shortener_dependency(self):
+        chart = self.root.parent / "deploy/http-service"
+        shutil.copytree(Path(__file__).resolve().parents[1] / "deploy/http-service", chart)
+        self.assertCountEqual([p.relative_to(chart).as_posix() for p in chart.rglob("*") if p.is_file()],
+                              release.HTTP_SOURCES)
+        self.response.read.side_effect = [(chart / name).read_bytes() for name in release.HTTP_SOURCES]
+        lock = release.prepare(self.root, REPO, None, "http-service")
+        self.assertEqual(lock, {"repo": REPO, "revision": REVISION, "workload": "http-service"})
+        self.assertEqual(release.load(self.root), lock)
+        self.assertEqual({c.args[0] for c in self.network.call_args_list}, {"raw.githubusercontent.com"})
+        with self.assertRaises(SystemExit):
+            release.prepare(self.root, REPO, self.image)
+        cache = self.argo_fixture()
+        with redirect_stdout(io.StringIO()):
+            release.stage_argo(self.root, lock)
+        release.stage_argo(self.root, lock, check=True)
+        app = yaml.safe_load((cache / "application.yaml").read_text())
+        self.assertEqual(app["metadata"]["name"], "http-service")
+        git = app["spec"]["source"]
+        self.assertEqual(git, {"repoURL": REPO, "targetRevision": REVISION, "path": "deploy/http-service",
+                               "helm": {"valueFiles": ["values.yaml"]}})
+        for filename, value in (("promote.yaml", "release-b.yaml"), ("rollback.yaml", "values.yaml")):
+            ops = yaml.safe_load((cache / filename).read_text())
+            self.assertEqual(ops[-2], {"op": "test", "path": "/spec/source", "value": git})
+            self.assertEqual(ops[-1], {"op": "replace", "path": "/spec/source/helm/valueFiles", "value": [value]})
+            git["helm"]["valueFiles"] = [value]
+
+    def test_unknown_workload_rejected_before_network(self):
+        with self.assertRaises(SystemExit):
+            release.prepare(self.root, REPO, self.image, "../other")
+        self.network.assert_not_called()
+
     def test_stage_and_recheck_without_overwriting(self):
         cache = self.argo_fixture()
         with redirect_stdout(io.StringIO()):
@@ -187,7 +219,8 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(spec["destination"], {"namespace": "lab-dev", "server": "https://kubernetes.default.svc"})
         self.assertEqual(project["spec"]["clusterResourceBlacklist"], [{"group": "*", "kind": "*"}])
         self.assertEqual(project["spec"]["namespaceResourceWhitelist"],
-                         [{"group": "apps", "kind": "Deployment"}, {"group": "", "kind": "Service"}])
+                         [{"group": "apps", "kind": "Deployment"}, {"group": "", "kind": "Service"},
+                          {"group": "autoscaling", "kind": "HorizontalPodAutoscaler"}])
 
     def test_promotion_and_rollback_require_the_reviewed_source_then_only_change_path(self):
         cache = self.argo_fixture()

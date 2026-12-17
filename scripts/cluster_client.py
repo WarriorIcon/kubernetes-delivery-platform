@@ -15,14 +15,14 @@ class Client:
         self.project = cfg["project_id"]
         self.command = [
             "kubectl", "--kubeconfig=" + cfg["kubeconfig_path"],
-            f"--context=gke_{self.project}_{cfg['zone']}_kdp-dev", "--server=" + cfg["cluster_server"],
+            f"--context=gke_{self.project}_{cfg['location']}_kdp-dev", "--server=" + cfg["cluster_server"],
         ]
 
     def __call__(self, *args, stdin=None):
         # Secret data goes only over stdin. Suppress diagnostics that could echo a rejected manifest.
         result = subprocess.run(
             [*self.command, *args], text=True, check=True, input=stdin, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL if stdin is not None else None, timeout=390,
+            stderr=subprocess.DEVNULL if stdin is not None else None, timeout=780,
         )
         return result.stdout
 
@@ -39,8 +39,10 @@ def verified():
 
 # Argo's controller label alone is shared by unrelated Applications.
 TRACKING = {
-    "deployment/url-shortener": "url-shortener:apps/Deployment:lab-dev/url-shortener",
-    "service/url-shortener": "url-shortener:/Service:lab-dev/url-shortener",
+    f"{kind}/{name}": f"{name}:{resource}:lab-dev/{name}"
+    for name in ("url-shortener", "http-service")
+    for kind, resource in (("deployment", "apps/Deployment"), ("service", "/Service"),
+                           ("hpa", "autoscaling/HorizontalPodAutoscaler"))
 }
 
 

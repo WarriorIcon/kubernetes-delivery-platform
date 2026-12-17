@@ -184,13 +184,13 @@ def bootstrap(kube, private, image):
         _create(kube, service)
     if not existing_db:
         _create(kube, database)
-    kube("-n", DB, "rollout", "status", "statefulset/postgres", "--timeout=5m")
+    kube("-n", DB, "rollout", "status", "statefulset/postgres", "--timeout=12m")
     if not migration:
         # StatefulSets reuse claim names. A replacement volume has a different UID.
         uid = _bound_uid(_get(kube, DB, "pvc/data-postgres-0"))
         job["metadata"].setdefault("annotations", {})[CLAIM_UID] = uid
         _create(kube, job)
-    kube("-n", DB, "wait", "--for=condition=complete", "job/migrate", "--timeout=5m")
+    kube("-n", DB, "wait", "--for=condition=complete", "job/migrate", "--timeout=12m")
     verify_migration(kube, image)
 
 
@@ -203,7 +203,10 @@ if __name__ == "__main__":
     parser.add_argument("action", choices=("bootstrap", "verify"))
     action = parser.parse_args().action
     root, kube = verified()
-    image = release.load(root)["image"]
+    lock = release.load(root)
+    if "image" not in lock:
+        raise SystemExit("The HTTP starter does not use a database.")
+    image = lock["image"]
     if action == "bootstrap":
         bootstrap(kube, Path.home() / ".local/share/kdp/dev/database", image)
     else:

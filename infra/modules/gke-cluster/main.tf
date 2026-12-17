@@ -1,18 +1,31 @@
-# Create a zonal Standard cluster on the caller's VPC and secondary ranges.
+locals {
+  autopilot = var.mode == "autopilot"
+}
+
 resource "google_container_cluster" "this" {
   project             = var.project_id
   name                = var.name
-  location            = var.zone
+  location            = var.location
+  enable_autopilot    = local.autopilot
   deletion_protection = var.deletion_protection
 
-  # Skip the temporary default pool. workers.tf owns the only node pool.
-  initial_node_count = 0
+  # Only Standard provisions a separate pool in workers.tf.
+  initial_node_count = local.autopilot ? null : 0
 
-  network               = var.network.network_id
-  subnetwork            = var.network.subnetwork_id
-  networking_mode       = "VPC_NATIVE"
-  datapath_provider     = "ADVANCED_DATAPATH"
-  enable_shielded_nodes = true
+  network           = var.network.network_id
+  subnetwork        = var.network.subnetwork_id
+  networking_mode   = "VPC_NATIVE"
+  datapath_provider = local.autopilot ? null : "ADVANCED_DATAPATH"
+
+  # The provider defaults Shielded Nodes to true. Setting it conflicts with Autopilot.
+  dynamic "cluster_autoscaling" {
+    for_each = local.autopilot ? [1] : []
+    content {
+      auto_provisioning_defaults {
+        service_account = var.node_service_account
+      }
+    }
+  }
 
   release_channel {
     channel = local.channel
@@ -42,24 +55,30 @@ resource "google_container_cluster" "this" {
     }
   }
 
-  workload_identity_config {
-    workload_pool = "${var.project_id}.svc.id.goog"
+  # GKE manages Workload Identity and these add-ons in Autopilot.
+  dynamic "workload_identity_config" {
+    for_each = local.autopilot ? [] : [1]
+    content {
+      workload_pool = "${var.project_id}.svc.id.goog"
+    }
   }
 
-  addons_config {
-    gce_persistent_disk_csi_driver_config {
-      enabled = true
-    }
-    http_load_balancing {
-      # Leave public ingress provisioning outside the baseline.
-      disabled = true
+  dynamic "addons_config" {
+    for_each = local.autopilot ? [] : [1]
+    content {
+      gce_persistent_disk_csi_driver_config {
+        enabled = true
+      }
+      http_load_balancing {
+        disabled = true
+      }
     }
   }
 
   lifecycle {
     precondition {
       condition     = local.supports_empty_cluster
-      error_message = "The ${var.zone} REGULAR default (${local.default_version}) must be at least 1.36.4-gke.1469000 to skip the default node pool."
+      error_message = "The ${var.location} REGULAR default (${local.default_version}) must be at least 1.36.4-gke.1469000 to skip the default node pool."
     }
   }
 }

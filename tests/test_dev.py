@@ -16,7 +16,7 @@ ROOTS = ("bootstrap/dev", *(f"live/dev/{layer}" for layer in dev.LAYERS))
 PROJECT = "atlas-k8s-delivery-dev"
 BUCKET = "tfstate-dev-" + "a" * 24
 ZONE = "us-central1-b"
-GKE = {"zone": ZONE, "machine_type": "e2-standard-4", "node_count": 1}
+GKE = {"mode": "standard", "region": "us-central1", "zone": ZONE, "machine_type": "e2-standard-4", "node_count": 1}
 SERVER = "https://dev.example.gke.goog"
 
 
@@ -138,7 +138,7 @@ class OperatorTests(unittest.TestCase):
             "foundation": {},
             "cloud-run": {},
             "cluster": {"node_service_account": email},
-            "platform": {"zone": ZONE, "kubeconfig_path": str(kubeconfig), "cluster_server": SERVER},
+            "platform": {"location": ZONE, "kubeconfig_path": str(kubeconfig), "cluster_server": SERVER},
         }
         for layer, extra in expected.items():
             dev.initialize(self.run_dir, layer, PROJECT, BUCKET)
@@ -324,7 +324,7 @@ class OperatorTests(unittest.TestCase):
         path = self.live / "platform"
         plan = "platform.tfplan"
         (path / plan).touch()
-        values = {"project_id": PROJECT, "zone": ZONE, "cluster_server": SERVER,
+        values = {"project_id": PROJECT, "location": ZONE, "cluster_server": SERVER,
                   "kubeconfig_path": str(self.private / "kubeconfig")}
         (path / "upstream.auto.tfvars.json").write_text(json.dumps(values))
         variables = {key: {"value": value} for key, value in values.items()}
@@ -362,7 +362,7 @@ class OperatorTests(unittest.TestCase):
                         dev.check_layer(self.run_dir, "cluster", PROJECT, BUCKET, name)
                     retired.assert_called_once_with(self.run_dir, BUCKET)
                     retired.reset_mock()
-        for key, other in (("zone", "us-central1-a"), ("machine_type", "e2-medium"), ("node_count", 2),
+        for key, other in (("mode", "autopilot"), ("region", "us-east1"), ("zone", "us-central1-a"), ("machine_type", "e2-medium"), ("node_count", 2),
                            ("project_id", "other-project"), ("node_service_account", "other-worker")):
             changed = {**variables, key: {"value": other}}
             show.return_value = json.dumps({"variables": changed})
@@ -463,7 +463,7 @@ class OperatorTests(unittest.TestCase):
     @patch("scripts.dev.inputs")
     def test_refresh_refuses_missing_unreadable_or_populated_state(self, inputs, check, pull, describe):
         path = self.live / "platform/upstream.auto.tfvars.json"
-        before = {"project_id": PROJECT, "zone": ZONE, "cluster_server": SERVER,
+        before = {"project_id": PROJECT, "location": ZONE, "cluster_server": SERVER,
                   "kubeconfig_path": str(self.private / "kubeconfig")}
         path.write_text(json.dumps(before))
         inputs.return_value = {**before, "cluster_server": "https://rebuilt.example.gke.goog"}
@@ -484,12 +484,36 @@ class OperatorTests(unittest.TestCase):
     @patch("scripts.dev.subprocess.run")
     @patch("scripts.dev.check_backend")
     @patch("scripts.dev.inputs")
+    def test_refresh_needs_old_location_and_empty_state_for_migration(self, inputs, check, run):
+        path = self.live / "platform/upstream.auto.tfvars.json"
+        current = {"project_id": PROJECT, "location": "us-central1", "cluster_server": SERVER,
+                   "kubeconfig_path": str(self.private / "kubeconfig")}
+        inputs.return_value = current
+        for key in ("zone", "location"):
+            before = {**current, "cluster_server": "https://old.example.gke.goog"}
+            del before["location"]
+            before[key] = ZONE
+            path.write_text(json.dumps(before))
+            for confirmation in (None, "us-central1-a"):
+                with self.assertRaises(SystemExit):
+                    dev.refresh_platform(self.run_dir, PROJECT, BUCKET, confirmation)
+            with patch("scripts.dev.require_empty_platform", side_effect=SystemExit("busy")), self.assertRaises(SystemExit):
+                dev.refresh_platform(self.run_dir, PROJECT, BUCKET, ZONE)
+            self.assertEqual(json.loads(path.read_text()), before)
+            with patch("scripts.dev.require_empty_platform") as empty:
+                dev.refresh_platform(self.run_dir, PROJECT, BUCKET, ZONE)
+                empty.assert_called_once_with(path.parent, BUCKET)
+            self.assertEqual(json.loads(path.read_text()), current)
+
+    @patch("scripts.dev.subprocess.run")
+    @patch("scripts.dev.check_backend")
+    @patch("scripts.dev.inputs")
     def test_refresh_refuses_target_changes_and_backend_mismatch(self, inputs, check, run):
         path = self.live / "platform/upstream.auto.tfvars.json"
-        before = {"project_id": PROJECT, "zone": ZONE, "cluster_server": SERVER,
+        before = {"project_id": PROJECT, "location": ZONE, "cluster_server": SERVER,
                   "kubeconfig_path": str(self.private / "kubeconfig")}
         path.write_text(json.dumps(before))
-        for change in ({"project_id": "other-project"}, {"zone": "us-central1-a"},
+        for change in ({"project_id": "other-project"}, {"location": "us-central1-a"},
                        {"kubeconfig_path": "/other"}, {"cluster_server": SERVER}):
             inputs.return_value = {**before, "cluster_server": "https://rebuilt.example.gke.goog", **change}
             with self.subTest(change=change), self.assertRaises(SystemExit):

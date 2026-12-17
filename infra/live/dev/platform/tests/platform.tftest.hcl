@@ -2,7 +2,8 @@ mock_provider "kubernetes" {}
 
 variables {
   project_id      = "example-dev-000001"
-  cluster_server  = "https://gke-example.us-central1-a.gke.goog"
+  location        = "us-central1"
+  cluster_server  = "https://gke-example.us-central1.gke.goog"
   kubeconfig_path = "/example/private/kubeconfig"
 }
 
@@ -10,7 +11,7 @@ run "two_dev_namespaces" {
   command = plan
 
   assert {
-    condition     = output.context == "gke_example-dev-000001_us-central1-a_kdp-dev"
+    condition     = output.context == "gke_example-dev-000001_us-central1_kdp-dev"
     error_message = "The provider must target the expected dev cluster."
   }
 
@@ -18,7 +19,8 @@ run "two_dev_namespaces" {
     condition = (
       toset(keys(output.runtime_accounts)) == toset(["lab-dev", "lab-dev-db"]) &&
       alltrue([for name in values(output.runtime_accounts) : name == "runtime"]) &&
-      local.quotas["lab-dev"].pods >= 4 &&
+      local.quotas["lab-dev"].pods == 8 &&
+      local.quotas["lab-dev"].cpu == "2" && local.quotas["lab-dev"].memory == "4Gi" &&
       local.quotas["lab-dev"].storage_gib == 0 &&
       local.quotas["lab-dev-db"].storage_gib == 10
     )
@@ -37,17 +39,18 @@ run "two_dev_namespaces" {
       ])
       ]) == toset([
       "lab-dev/probe/lab-dev/url-shortener/TCP/8080",
+      "lab-dev/http-client/lab-dev/http-service/TCP/http",
       "lab-dev/url-shortener/lab-dev-db/postgres/TCP/5432",
       "lab-dev-db/migrate/lab-dev-db/postgres/TCP/5432",
     ])
-    error_message = "Allow only the probe to the API and the API and migration job to PostgreSQL."
+    error_message = "Only approved clients may reach either API. Only the shortener and migration job may reach PostgreSQL."
   }
 }
 
 run "alternate_dev_zone" {
   command = plan
   variables {
-    zone           = "us-west1-b"
+    location       = "us-west1-b"
     cluster_server = "https://gke-example.us-west1-b.gke.goog"
   }
   assert {
@@ -56,10 +59,18 @@ run "alternate_dev_zone" {
   }
 }
 
+run "reject_ambiguous_location" {
+  command = plan
+  variables {
+    location = "us-central1/a"
+  }
+  expect_failures = [var.location]
+}
+
 run "reject_insecure_endpoint" {
   command = plan
   variables {
-    cluster_server = "http://gke-example.us-central1-a.gke.goog"
+    cluster_server = "http://gke-example.us-central1.gke.goog"
   }
   expect_failures = [var.cluster_server]
 }
@@ -67,7 +78,7 @@ run "reject_insecure_endpoint" {
 run "reject_non_gke_endpoint" {
   command = plan
   variables {
-    cluster_server = "https://gke-example.us-central1-a.gke.goog.example.org"
+    cluster_server = "https://gke-example.us-central1.gke.goog.example.org"
   }
   expect_failures = [var.cluster_server]
 }
