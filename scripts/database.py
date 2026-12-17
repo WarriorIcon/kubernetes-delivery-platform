@@ -6,20 +6,26 @@ from pathlib import Path
 import re
 import secrets
 import subprocess
+from string import Template
 from tempfile import TemporaryDirectory
 
 import yaml
 
+if __package__:
+    from . import release
+else:
+    import release
 
-SOURCE = Path(__file__).resolve().parents[1] / "deploy/database"
-DB = "lab-dev-db"
-APP = "lab-dev"
-HOST = "postgres.lab-dev-db.svc.cluster.local"
+
+ROOT = Path(__file__).resolve().parents[1]
+DB = "data-dev"
+APP = "app-dev"
+HOST = "postgres.data-dev.svc.cluster.local"
 OWNER = "app.kubernetes.io/managed-by"
 MANAGER = "kdp-bootstrap"
 CLAIM_UID = "kdp-postgres-claim-uid"
 FILES = ("ca.crt", "server.key", "server.crt", "app_password", "postgres_password")
-SECRETS = ((DB, "postgres-server"), (DB, "shortener-db"), (APP, "shortener-db"))
+SECRETS = ((DB, "postgres-server"), (DB, "application-db"), (APP, "application-db"))
 
 
 def _openssl(directory, *args):
@@ -101,9 +107,9 @@ def _create(kube, obj):
     kube("-n", obj["metadata"]["namespace"], "create", "-f", "-", "-o", "name", stdin=json.dumps(obj))
 
 
-def _ensure_secrets(kube, existing, identity):
+def _ensure_secrets(kube, existing, identity, hba):
     server = {k: identity[k] for k in ("server.crt", "server.key", "postgres_password")}
-    server["pg_hba.conf"] = (SOURCE / "pg_hba.conf").read_bytes()
+    server["pg_hba.conf"] = hba
     client = {k: identity[k] for k in ("ca.crt", "app_password")}
     missing = []
     for (namespace, name), obj in existing.items():
@@ -121,9 +127,50 @@ def _ensure_secrets(kube, existing, identity):
         _create(kube, obj)
 
 
-def _check_image(image):
-    if not re.fullmatch(r"ghcr\.io/[a-z0-9][a-z0-9-]*/go-url-shortener@sha256:[a-f0-9]{64}", image):
-        raise SystemExit("Use the verified GHCR shortener digest for migration.")
+def _approved(path, revision):
+    """Reject local substitutions and consume only the bytes from the pinned commit."""
+    source = ROOT / path
+    try:
+        if (not re.fullmatch(r"[0-9a-f]{40}", revision) or source.resolve() != source
+                or ROOT not in source.parents or not source.is_file()):
+            raise ValueError
+        body = subprocess.check_output(
+            ["git", "--no-replace-objects", "cat-file", "blob", f"{revision}:{path}"],
+            cwd=ROOT, stderr=subprocess.DEVNULL, timeout=10,
+        )
+        if source.read_bytes() == body:
+            return body
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        pass
+    raise SystemExit(f"Expected {path} from the approved release commit.")
+
+
+def _manifests(lock):
+    """Bind one operator-managed instance to the application's reviewed migration Job."""
+    if lock.get("postgres") is not True:
+        raise SystemExit("Select an application with a reviewed PostgreSQL migration.")
+    app = release.app_dir(lock["workload"])
+    revision, image = lock["revision"], lock["image"]
+    if not release.IMAGE.fullmatch(image):
+        raise SystemExit("Use the verified application digest for migration.")
+    # A migration receives the admin password. Check its image against Git independently.
+    if yaml.safe_load(_approved(f"{app}/values.yaml", revision))["image"] != image:
+        raise SystemExit("The migration digest differs from the approved application image.")
+    job = yaml.safe_load(_approved(f"{app}/migrate.yaml", revision))
+    container, = job["spec"]["template"]["spec"]["containers"]
+    if not container.get("command"):
+        raise SystemExit("Configure an explicit migration command before granting administrator access.")
+    container["image"] = image
+    # Only simple identifiers can be substituted into the server and pg_hba files.
+    env = {item["name"]: item.get("value") for item in container["env"]}
+    names = {key: env.get(key) for key in ("DATABASE_NAME", "DATABASE_USER")}
+    if (not all(isinstance(v, str) and re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", v) for v in names.values())
+            or names["DATABASE_USER"] == "postgres" or names["DATABASE_USER"].startswith("pg_")):
+        raise SystemExit("Review DATABASE_NAME and DATABASE_USER in the migration Job.")
+    postgres = Template(_approved("deploy/database/postgres.yaml", revision).decode()).substitute(names)
+    hba = Template(_approved("deploy/database/pg_hba.conf", revision).decode()).substitute(names)
+    service, database = yaml.safe_load_all(postgres)
+    return service, database, job, hba.encode()
 
 
 def _bound_uid(claim):
@@ -135,12 +182,24 @@ def _bound_uid(claim):
     return uid
 
 
-def _check_job(job, claim, image, *, require_complete):
+def _check_job(job, claim, expected, *, require_complete):
     if not job or job["metadata"].get("deletionTimestamp"):
         raise SystemExit("Expected the migration Job for this deployment.")
-    containers = job["spec"]["template"]["spec"]["containers"]
-    if len(containers) != 1 or containers[0]["image"] != image or containers[0].get("command") != ["/migrate"]:
+    pod = job["spec"]["template"]["spec"]
+    approved = expected["spec"]["template"]["spec"]
+    containers = pod["containers"]
+    target, = approved["containers"]
+    if len(containers) != 1 or any(containers[0].get(k) != target.get(k) for k in ("image", "command", "args")):
         raise SystemExit("The existing migration Job uses another digest or command. Review it first.")
+    # Compare effective connection inputs, including projected Secret keys and paths.
+    # Ignore scheduler defaults and resource adjustments made by GKE Autopilot.
+    fields = ("env", "envFrom", "volumeMounts", "volumeDevices", "workingDir", "lifecycle")
+    defaults = {"volumes": [], "initContainers": [], "hostAliases": [], "hostNetwork": False,
+                "dnsPolicy": "ClusterFirst", "dnsConfig": None, "enableServiceLinks": True,
+                "serviceAccountName": "default", "automountServiceAccountToken": None}
+    if (any(containers[0].get(k) != target.get(k) for k in fields)
+            or any(pod.get(k, v) != approved.get(k, v) for k, v in defaults.items())):
+        raise SystemExit("The migration Job connection settings or Secret mounts differ from the approved Job.")
     if job["metadata"].get("annotations", {}).get(CLAIM_UID) != _bound_uid(claim):
         raise SystemExit("Migration Job does not match the current PostgreSQL claim. Review it before retry.")
     conditions = {c["type"] for c in job.get("status", {}).get("conditions", []) if c["status"] == "True"}
@@ -150,33 +209,30 @@ def _check_job(job, claim, image, *, require_complete):
         raise SystemExit("The migration Job has not completed.")
 
 
-def verify_migration(kube, image):
+def verify_migration(kube, lock):
     """Require evidence of a successful migration on the current database volume."""
-    _check_image(image)
+    _, _, expected, _ = _manifests(lock)
     job = _get(kube, DB, "job/migrate")
     claim = _get(kube, DB, "pvc/data-postgres-0")
-    _check_job(job, claim, image, require_complete=True)
+    _check_job(job, claim, expected, require_complete=True)
 
 
-def bootstrap(kube, private, image):
+def bootstrap(kube, private, lock):
     """Use the caller's verified GKE client. Only the migration Job gets both passwords."""
-    _check_image(image)
-    service, database = yaml.safe_load_all((SOURCE / "postgres.yaml").read_text())
-    job = yaml.safe_load((SOURCE / "migrate.yaml").read_text())
-    job["spec"]["template"]["spec"]["containers"][0]["image"] = image
+    service, database, job, hba = _manifests(lock)
     claim = _get(kube, DB, "pvc/data-postgres-0")
     existing_service = _get(kube, DB, "service/postgres")
     existing_db = _get(kube, DB, "statefulset/postgres")
     migration = _get(kube, DB, "job/migrate")
     if migration:
-        _check_job(migration, claim, image, require_complete=False)
+        _check_job(migration, claim, job, require_complete=False)
         if not existing_db:
             raise SystemExit("Review the existing migration Job and missing database resources.")
     try:
         existing = {(ns, name): _get(kube, ns, "secret/" + name) for ns, name in SECRETS}
         occupied = any((claim, existing_db, existing_service, migration, *existing.values()))
         identity = _identity(private, occupied)
-        _ensure_secrets(kube, existing, identity)
+        _ensure_secrets(kube, existing, identity, hba)
     except (subprocess.SubprocessError, ValueError, KeyError):
         raise SystemExit("Could not verify or create the private database Secrets.") from None
 
@@ -191,24 +247,21 @@ def bootstrap(kube, private, image):
         job["metadata"].setdefault("annotations", {})[CLAIM_UID] = uid
         _create(kube, job)
     kube("-n", DB, "wait", "--for=condition=complete", "job/migrate", "--timeout=12m")
-    verify_migration(kube, image)
+    _check_job(_get(kube, DB, "job/migrate"), _get(kube, DB, "pvc/data-postgres-0"),
+               job, require_complete=True)
 
 
 if __name__ == "__main__":
     import argparse
     from cluster_client import verified
-    import release
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("bootstrap", "verify"))
     action = parser.parse_args().action
     root, kube = verified()
     lock = release.load(root)
-    if "image" not in lock:
-        raise SystemExit("The HTTP starter does not use a database.")
-    image = lock["image"]
     if action == "bootstrap":
-        bootstrap(kube, release.private_dir(root.parent) / "database" / kube.project, image)
+        bootstrap(kube, release.private_dir(root.parent) / "database" / kube.project, lock)
     else:
-        verify_migration(kube, image)
+        verify_migration(kube, lock)
     print("Migration complete for the current volume and approved image.")

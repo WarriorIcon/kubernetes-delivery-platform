@@ -12,11 +12,12 @@ from scripts.cluster_client import Client
 
 
 PROJECT = "example-delivery-dev"
-APPLICATION = r.ARGO + "/url-shortener"
+APPLICATION = r.ARGO + "/orders"
 POLICY_APP = r.ARGO + "/network-policy"
 LOCK = {"repo": "https://github.com/example/platform.git", "revision": "a" * 40}
-HTTP = {**LOCK, "workload": "http-service"}
-LOCK["image"] = "ghcr.io/example/go-url-shortener@sha256:" + "b" * 64
+HTTP = {**LOCK, "workload": "http-service", "postgres": False, "candidate": "digest"}
+LOCK.update(workload="orders", postgres=True, candidate="digest")
+LOCK["image"] = "ghcr.io/example/go-orders@sha256:" + "b" * 64
 
 
 class TargetTests(unittest.TestCase):
@@ -61,12 +62,11 @@ class Cluster:
     def __init__(self):
         self.crd = True
         self.vpa = None
-        self.application = application("url-shortener", "delivery", path="deploy/shortener/a",
-                                       kustomize={"images": ["shortener.invalid/required-digest=" + LOCK["image"]]})
-        self.policy_app = application("network-policy", "platform-network", path="deploy/platform/network-policies",
-                                      directory={"include": "url-shortener.yaml", "recurse": False, "jsonnet": {}})
+        self.application = application("orders", "delivery", path="deploy/charts/http-service",
+                                       helm={"valueFiles": ["../../applications/orders/values.yaml"]})
+        self.policy_app = application("network-policy", "platform-network", path="deploy/platform/overlays/orders")
         self.policies = {
-            r.APP: [policy(r.APP, "probe-to-api")],
+            r.APP: [policy(r.APP, "client-to-http")],
             r.DB: [policy(r.DB, "api-to-database"), policy(r.DB, "migrate-to-database")],
         }
         self.claim = {
@@ -78,11 +78,11 @@ class Cluster:
             "spec": {"persistentVolumeReclaimPolicy": "Delete",
                      "claimRef": {"namespace": r.DB, "name": r.CLAIM, "uid": "dev-uid"}},
         }
-        self.owners = {(ns, name): owner for ns, name, owner in r.WORKLOADS + r.SECRETS}
+        self.owners = {(ns, name): owner for ns, name, owner in (r.managed_resources("orders") + r.DATABASE) + r.SECRETS}
         self.tracking = {
-            "service/url-shortener": "url-shortener:/Service:lab-dev/url-shortener",
-            "hpa/url-shortener": "url-shortener:autoscaling/HorizontalPodAutoscaler:lab-dev/url-shortener",
-            "deployment/url-shortener": "url-shortener:apps/Deployment:lab-dev/url-shortener",
+            "service/orders": "orders:/Service:app-dev/orders",
+            "hpa/orders": "orders:autoscaling/HorizontalPodAutoscaler:app-dev/orders",
+            "deployment/orders": "orders:apps/Deployment:app-dev/orders",
         }
         self.inventory = {r.APP: [], r.DB: []}
         self.failure = False
@@ -163,8 +163,8 @@ class RetirementTests(unittest.TestCase):
 
     def test_detach_first_wait_for_disk_before_secrets_and_retry(self):
         r.retire(self.kube, PROJECT, LOCK)
-        expected = [APPLICATION, POLICY_APP, *(name for _, name, _ in r.WORKLOADS),
-                    "networkpolicy/probe-to-api", "networkpolicy/api-to-database", "networkpolicy/migrate-to-database",
+        expected = [APPLICATION, POLICY_APP, *(name for _, name, _ in (r.managed_resources("orders") + r.DATABASE)),
+                    "networkpolicy/client-to-http", "networkpolicy/api-to-database", "networkpolicy/migrate-to-database",
                     "pvc/" + r.CLAIM, "wait for disk", *(name for _, name, _ in r.SECRETS)]
         self.assertEqual(self.kube.changes, expected)
         r.retire(self.kube, PROJECT, LOCK)
@@ -172,7 +172,7 @@ class RetirementTests(unittest.TestCase):
         r.assert_retired(self.kube)
 
     def test_optional_vpa_must_be_retired_explicitly(self):
-        self.kube.vpa = "vpa/url-shortener"
+        self.kube.vpa = "vpa/orders"
         with self.assertRaisesRegex(SystemExit, "VPA"):
             r.retire(self.kube, PROJECT, LOCK)
         with self.assertRaisesRegex(SystemExit, "VPA"):
@@ -185,9 +185,10 @@ class RetirementTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "selected workload"):
             r.retire(self.kube, PROJECT, HTTP)
         self.assertFalse(self.kube.changes)
-        self.kube.application = application("http-service", "delivery", path="deploy/http-service",
-                                            helm={"valueFiles": ["release-b.yaml"]})
-        self.kube.policy_app["spec"]["source"]["directory"]["include"] = "http-service.yaml"
+        self.kube.application = application("http-service", "delivery", path="deploy/charts/http-service",
+                                            helm={"valueFiles": ["../../applications/http-service/values.yaml",
+                                                                 "../../applications/http-service/release-b.yaml"]})
+        self.kube.policy_app["spec"]["source"]["path"] = "deploy/platform/overlays/http-service"
         self.kube.policies = {r.APP: [policy(r.APP, "client-to-http")], r.DB: []}
         with self.assertRaisesRegex(SystemExit, "PersistentVolumeClaim"):
             r.retire(self.kube, PROJECT, HTTP)
@@ -195,7 +196,7 @@ class RetirementTests(unittest.TestCase):
         self.kube.claim = self.kube.volume = None
         self.kube.owners = {(ns, resource): owner
                             for ns, resource, owner in r.managed_resources("http-service")}
-        self.kube.tracking = {k.replace("url-shortener", "http-service"): v.replace("url-shortener", "http-service")
+        self.kube.tracking = {k.replace("orders", "http-service"): v.replace("orders", "http-service")
                               for k, v in self.kube.tracking.items()}
         r.retire(self.kube, PROJECT, HTTP)
         self.assertEqual(self.kube.changes, [r.ARGO + "/http-service", POLICY_APP, "hpa/http-service",
@@ -209,7 +210,7 @@ class RetirementTests(unittest.TestCase):
         self.kube.owners.clear()
         self.kube.policies[r.DB] = []
         r.retire(self.kube, PROJECT, LOCK)
-        self.assertEqual(self.kube.changes, [POLICY_APP, "networkpolicy/probe-to-api"])
+        self.assertEqual(self.kube.changes, [POLICY_APP, "networkpolicy/client-to-http"])
         cluster = Cluster()
         cluster.policy_app = None
         r.retire(cluster, PROJECT, LOCK)
@@ -217,16 +218,16 @@ class RetirementTests(unittest.TestCase):
         r.assert_retired(cluster)
 
     def test_orphaned_service_needs_our_exact_tracking_id(self):
-        for value in ("", "another:/Service:lab-dev/url-shortener", "url-shortener:/Service:elsewhere/url-shortener"):
+        for value in ("", "another:/Service:app-dev/orders", "orders:/Service:elsewhere/orders"):
             cluster = Cluster()
             cluster.application = None
-            cluster.tracking["service/url-shortener"] = value
+            cluster.tracking["service/orders"] = value
             with self.assertRaisesRegex(SystemExit, "tracking ID"):
                 r.retire(cluster, PROJECT, LOCK)
             self.assertFalse(cluster.changes)
         self.kube.application = None
         r.retire(self.kube, PROJECT, LOCK)
-        self.assertIn("service/url-shortener", self.kube.changes)
+        self.assertIn("service/orders", self.kube.changes)
 
     def test_cancel_without_tty_or_correct_project(self):
         with patch("scripts.retire.sys.stdin.isatty", return_value=False), self.assertRaises(SystemExit):
@@ -243,23 +244,23 @@ class RetirementTests(unittest.TestCase):
             lambda c: c.application["spec"]["source"].update(targetRevision="b" * 40),
             lambda c: c.application["spec"]["source"].update(path="deploy/other"),
             lambda c: c.application["spec"]["source"].update(kustomize={"images": ["different"]}),
-            lambda c: c.policy_app["spec"]["source"]["directory"].update(recurse=True),
+            lambda c: c.policy_app["spec"]["source"].update(directory={"recurse": True}),
             lambda c: c.policy_app["metadata"].update(finalizers=["resources-finalizer.argocd.argoproj.io"]),
             lambda c: c.policy_app["metadata"].update(labels={}),
             lambda c: c.policy_app["spec"].update(project="delivery"),
             lambda c: c.policy_app["spec"]["destination"].update(namespace=r.DB),
             lambda c: c.policy_app["spec"]["source"].update(repoURL="another.git"),
             lambda c: c.policy_app["spec"]["source"].update(path="another-path"),
-            lambda c: c.policy_app["spec"]["source"]["directory"].update(include="http-service.yaml"),
+            lambda c: c.policy_app["spec"]["source"].update(path="deploy/platform/overlays/http-service"),
             lambda c: c.policies[r.DB][0]["metadata"].update(labels={}),
             lambda c: c.policies[r.APP][0]["metadata"].update(annotations={}),
-            lambda c: c.policies[r.APP].append(policy(r.APP, "client-to-http")),
+            lambda c: c.policies[r.APP].append(policy(r.APP, "unrelated")),
             lambda c: c.volume["spec"].update(persistentVolumeReclaimPolicy="Retain"),
             lambda c: c.volume["spec"]["claimRef"].update(uid="previous"),
             lambda c: c.volume["metadata"].update(name="other"),
             lambda c: c.claim["metadata"].update(labels={}),
-            lambda c: c.tracking.update({"hpa/url-shortener": "other"}),
-            lambda c: c.owners.update({(r.APP, "deployment/url-shortener"): "other"}),
+            lambda c: c.tracking.update({"hpa/orders": "other"}),
+            lambda c: c.owners.update({(r.APP, "deployment/orders"): "other"}),
             lambda c: c.owners.update({(r.DB, "secret/postgres-server"): "other"}),
         ):
             cluster = Cluster()

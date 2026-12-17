@@ -1,0 +1,22 @@
+image: ghcr.io/warrioricon/go-url-shortener@sha256:c52f9f1033bce4909d54e00aca6febc44824c6580b975ee12f000d44833ad40e
+runAsUser: 10001
+containerPort: 8080
+readinessPath: /readyz
+livenessPath: /livez
+revision: release-a
+podMetadata: true
+env:
+  ALLOWED_ORIGINS: "https://example.com"
+  ALLOW_ANY_HTTP_DESTINATION: "false"
+  CACHE_ENABLED: "false"
+  DATABASE_HOST: postgres.data-dev.svc.cluster.local
+  DATABASE_NAME: url_shortener
+  DATABASE_USER: url_app
+  DATABASE_SSLMODE: verify-full
+  DATABASE_PASSWORD_FILE: /run/secrets/app_password
+  PGSSLROOTCERT: /run/secrets/ca.crt
+
+# The database bootstrap creates this Secret in the application namespace.
+secretFiles:
+  name: application-db
+  keys: [app_password, ca.crt]

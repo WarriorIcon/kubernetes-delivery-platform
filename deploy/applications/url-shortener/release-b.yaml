@@ -1,0 +1,4 @@
+# Change the destination policy while keeping the image and database unchanged.
+revision: release-b
+env:
+  ALLOWED_ORIGINS: "https://example.com,https://example.org"

@@ -3,7 +3,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: network-policy-reader
-  namespace: lab-dev
+  namespace: app-dev
 rules:
   - apiGroups: [networking.k8s.io]
     resources: [networkpolicies]
@@ -13,7 +13,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: network-policy-reader
-  namespace: lab-dev
+  namespace: app-dev
 subjects:
   - kind: ServiceAccount
     name: argocd-application-controller
@@ -30,23 +30,23 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: network-policy-reconciler
-  namespace: lab-dev
+  namespace: app-dev
 rules:
   # Kubernetes cannot restrict create by name. Review the pinned source before sync.
   - apiGroups: [networking.k8s.io]
     resources: [networkpolicies]
     verbs: [create]
-  # Only the operator deletes policies. The baseline stays under Terraform control.
+  # Only the operator deletes policies or changes default-deny ingress.
   - apiGroups: [networking.k8s.io]
     resources: [networkpolicies]
-    resourceNames: [probe-to-api, client-to-http]
+    resourceNames: [client-to-http]
     verbs: [update, patch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: network-policy-reconciler
-  namespace: lab-dev
+  namespace: app-dev
 subjects:
   - kind: ServiceAccount
     name: argocd-application-controller

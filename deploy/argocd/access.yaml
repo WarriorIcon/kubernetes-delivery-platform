@@ -1,9 +1,9 @@
-# These workload grants apply only in lab-dev. NetworkPolicy has separate roles.
+# These workload grants apply only in app-dev. NetworkPolicy has separate roles.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: workload-reconciler
-  namespace: lab-dev
+  namespace: app-dev
 rules:
   - apiGroups: [apps]
     resources: [deployments]
@@ -19,7 +19,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: workload-reconciler
-  namespace: lab-dev
+  namespace: app-dev
 subjects:
   - kind: ServiceAccount
     name: argocd-application-controller
@@ -33,7 +33,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: workload-reader
-  namespace: lab-dev
+  namespace: app-dev
 rules:
   - apiGroups: [""]
     resources: [pods, services, events]
@@ -49,7 +49,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: workload-reader
-  namespace: lab-dev
+  namespace: app-dev
 subjects:
   - kind: ServiceAccount
     name: argocd-application-controller

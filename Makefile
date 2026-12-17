@@ -1,19 +1,15 @@
 .DEFAULT_GOAL := help
 SHELL := /bin/bash
-WORKLOAD ?= url-shortener
-IMAGE ?= ghcr.io/warrioricon/go-url-shortener@sha256:c52f9f1033bce4909d54e00aca6febc44824c6580b975ee12f000d44833ad40e
+WORKLOAD ?= http-service
 GITOPS_REPO ?= https://github.com/WarriorIcon/kubernetes-delivery-platform.git
 PYTHON ?= python3
-FIXTURE := local/network-policy
 ROOTS := infra/bootstrap/dev \
          infra/live/dev/foundation \
          infra/live/dev/cluster \
          infra/live/dev/platform \
          infra/live/dev/cloud-run
 
-.PHONY: render validate validate-terraform argo-install pre-push
-render:
-	@kubectl kustomize $(FIXTURE)
+.PHONY: validate validate-terraform argo-install pre-push
 
 validate:
 	@for file in scripts/*.sh; do bash -n "$$file" || exit 1; done
@@ -65,28 +61,30 @@ pre-push:
 .PHONY: help check preview release-ready
 help:
 	@printf '%s\n' \
-	  'make preview         Compare the two local Kustomize overlays' \
+	  'make preview         Render the HTTP chart and selected network overlay' \
 	  'make preview-bootstrap  Show the six-resource Terraform plan with mock providers' \
 	  'make check           Test locally and validate all five Terraform roots' \
 	  'make chart-template  Render the pinned Argo CD chart locally' \
 	  'make chart-check     Verify Helm images, permissions and Services' \
 	  'make argo-install    Install Argo CD and sync the selected ingress rules' \
-	  'make release-ready   Prepare the pinned release (or add WORKLOAD=http-service)' \
+	  'make release-ready   Prepare a published release (default WORKLOAD=http-service)' \
 	  'See docs/delivery.md for kubectl and docs/google-cloud.md for Terraform.'
 
 check: validate validate-terraform
 
-# Render both files before comparing. Only diff status 1 means a normal difference.
+export GITOPS_REPO WORKLOAD
+# The optional candidate inherits the application's base values.
 preview:
-	@set -eu; tmp=$$(mktemp -d); trap 'rm -f "$$tmp/a" "$$tmp/b"; rmdir "$$tmp"' EXIT; \
-	  kubectl kustomize deploy/shortener/a > "$$tmp/a"; \
-	  kubectl kustomize deploy/shortener/b > "$$tmp/b"; \
-	  diff -u --label release-a --label release-b "$$tmp/a" "$$tmp/b" || test $$? -eq 1
-	@echo 'B allows example.org. Rolling back to A removes it. No cluster was contacted.'
+	@set -euo pipefail; \
+	  $(PYTHON) -B -c 'import os; from scripts.release import app_dir; app_dir(os.environ["WORKLOAD"])'; \
+	  dir="deploy/applications/$$WORKLOAD"; \
+	  args=("$$WORKLOAD" deploy/charts/http-service -n app-dev -f "$$dir/values.yaml"); \
+	  helm template "$${args[@]}"; \
+	  if [[ -f $$dir/release-b.yaml ]]; then \
+	    helm template "$${args[@]}" -f "$$dir/release-b.yaml" >/dev/null; \
+	  fi; \
+	  echo '---'; kubectl kustomize "deploy/platform/overlays/$$WORKLOAD"
 
-export GITOPS_REPO IMAGE WORKLOAD
 release-ready: chart-check
-	@if [[ "$$WORKLOAD" == http-service ]]; then \
-	  helm lint deploy/http-service && helm lint deploy/http-service -f deploy/http-service/release-b.yaml || exit 1; \
-	fi
+	@$(MAKE) --no-print-directory preview >/dev/null
 	@$(PYTHON) -B scripts/release.py

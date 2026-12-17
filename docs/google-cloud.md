@@ -160,12 +160,12 @@ Require the same six addresses and **No changes** (exit 0). Preserve the private
 - **[Cloud Run](cloud-run.md)** — Follow the independent service runbook. Skip all GKE steps.
 - **GKE** — Use Bash, Git, GNU Make, Python 3.10+, PyYAML, OpenSSL, Terraform 1.11–1.x, Helm 4, Google Cloud CLI, the [GKE auth plugin](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/cluster-access-for-kubectl) and kubectl 1.36. Check `gke-gcloud-auth-plugin --version`.
 
-For GKE, choose **one** release on a reviewed, published commit before creating compute. Keep HEAD fixed through teardown.
+For GKE, choose **one** release on a reviewed, published commit before creating compute. Keep HEAD fixed except during a [reviewed version change](delivery.md#deploy-another-version).
 
 | Workload | Prepare once | Verified before provisioning |
 | --- | --- | --- |
-| [Go API and PostgreSQL](delivery.md#go-url-shortener) | `make release-ready` | Git files, anonymous GHCR manifest, Argo CD chart and CRDs |
-| [Stateless HTTP starter](delivery.md#http-service) | `make release-ready WORKLOAD=http-service` | Git files, both sets of chart values, Argo CD chart and CRDs. Verify registry access for custom images separately. |
+| [HTTP starter](delivery.md#http-service) | `make release-ready` | Helm values, ingress overlay, Argo CD chart and CRDs. Verify custom registry pulls separately. |
+| [Go API and PostgreSQL](delivery.md#go-url-shortener) | `make release-ready WORKLOAD=url-shortener` | The same checks plus the GHCR manifest, migration and database inputs. |
 
 The release lock binds the checkout to the selected workload. [Using a fork or changing release](delivery.md#release-inputs) requires a fresh review.
 
@@ -228,9 +228,9 @@ python3 -m scripts.dev preflight cluster &&
   terraform -chdir="$platform" plan -input=false -out=platform.tfplan
 ```
 
-Check `enable_database_namespace` against your prepared release. The HTTP starter creates **6 managed objects** in `lab-dev`. Go adds `lab-dev-db` for **12 in total**. Each namespace gets restricted Pod Security, a quota, runtime and default ServiceAccount configuration, an observer Role and [default-deny ingress](../infra/modules/kube-baseline/network_policy.tf). Check the expected namespaces and default account adoption. Argo CD installs [workload exceptions](delivery.md#network-policies) next.
+Check `enable_database_namespace` against the release. Expect **3 managed resources** for `app-dev`, or **6 total** with `data-dev`. Terraform creates restricted namespaces, adopts each default service account and creates a tokenless runtime account per namespace. The operator installs [default-deny ingress, quotas and inspection permissions](../deploy/platform/namespaces/) with `make argo-install` before starting a workload. Leave the namespaces empty until then.
 
-If an older plan shows Terraform deleting existing allow rules, stop. This setup targets a fresh platform. Keep the previous version through teardown or plan an explicit ownership transfer before changing a running deployment.
+This layout targets a fresh installation. If an existing plan would remove namespaces, quotas, roles or policies, stop. Keep the original revision for teardown or arrange a reviewed ownership transfer.
 
 ```bash
 python3 -m scripts.dev preflight platform --plan platform.tfplan &&
@@ -282,6 +282,16 @@ Verify empty state. Check GKE, VMs, disks, addresses, forwarding rules, NAT and 
 <summary>Rebuild a retired cluster</summary>
 
 Do not replace a live cluster to change modes. Retire workloads, verify empty remote platform state, retire the old cluster and verify empty cluster state. Take exclusive access. Only then change mode or location and provision the replacement. Preserve the project, bucket, old location and original kubeconfig path.
+
+If the workload or commit changes, archive the retired release in the same private profile **after verifying both live inventory and state are empty**. Confirm that the old database and disk are gone and follow the [database identity cleanup](delivery.md#retire-the-workload) if applicable. Keep the gcloud profile, kubeconfig and Terraform inputs intact.
+
+```bash
+source scripts/session.sh &&
+  retired=$(mktemp -d "$dev/retired.XXXXXXXX") &&
+  mv "$dev/release.json" "$argo" "$retired/"
+```
+
+Switch to the reviewed published commit and [prepare the replacement release](#choose-a-target) before creating compute. For the identical commit and workload, keep the verified files and recheck with `python3 scripts/release.py --check`.
 
 Fetch new credentials as in step 4, stopping before `init platform`. If the endpoint or database namespace selection changed after retirement, use `python3 -m scripts.dev refresh-platform`. To switch locations or migrate an old `zone` field, explicitly confirm the previous location, for example `python3 -m scripts.dev refresh-platform --previous-location us-central1-a`. This verifies the new GKE target, unchanged project and kubeconfig path, and existing empty remote platform state before updating local inputs. It refuses missing, unreadable or nonempty state.
 

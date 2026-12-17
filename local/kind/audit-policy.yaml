@@ -1,9 +1,0 @@
-apiVersion: audit.k8s.io/v1
-kind: Policy
-# Keep completion records without duplicating them at request arrival.
-omitStages:
-  - RequestReceived
-rules:
-  # Record who requested what, and the result, without request/response bodies.
-  # Metadata still includes object names and request URIs. Do not put secrets there.
-  - level: Metadata

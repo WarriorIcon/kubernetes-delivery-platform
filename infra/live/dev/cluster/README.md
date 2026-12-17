@@ -28,7 +28,7 @@ Standard derives the region from the zone and uses a fixed worker pool with auto
 | CPU and memory | Workload manifests | 100m CPU and 128 MiB requested per API pod. [Autopilot may adjust requests](https://docs.cloud.google.com/kubernetes-engine/docs/concepts/autopilot-resource-requests). |
 | Rightsizing | Operator | [Optional VPA recommendations](../../../../docs/delivery.md#inspect-scaling) for the Go API. No automatic resizing. |
 
-The [application quota](../platform/main.tf) allows eight pods, two requested CPUs and 4 GiB of requested memory. Size for the HPA maximum, one surge pod, terminating pods and the probe. Check database connection limits before increasing replicas. [GKE pricing](https://cloud.google.com/kubernetes-engine/pricing) distinguishes the management fee from compute. Budget separately for storage, addresses, NAT and traffic.
+The [application quota](../../../../deploy/platform/namespaces/base/quota.yaml) allows eight pods, two requested CPUs and 4 GiB of requested memory. Size for the HPA maximum, one surge pod, terminating pods and the probe. Check database connection limits before increasing replicas. [GKE pricing](https://cloud.google.com/kubernetes-engine/pricing) distinguishes the management fee from compute. Budget separately for storage, addresses, NAT and traffic.
 
 ## Upgrade from bootstrap settings
 

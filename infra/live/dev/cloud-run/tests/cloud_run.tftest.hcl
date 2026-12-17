@@ -125,6 +125,26 @@ run "rollback_traffic_only" {
   }
 }
 
+run "sample_pair_with_custom_identity" {
+  command = plan
+
+  variables {
+    service_name = "preview"
+    account_id   = "preview-runtime"
+    region       = "us-east1"
+  }
+
+  assert {
+    condition = (
+      output.service_name == "preview" && output.region == "us-east1" &&
+      module.service.image == var.stable_image &&
+      startswith(var.stable_image, "us-docker.pkg.dev/google-samples/") &&
+      startswith(var.candidate_image, "us-docker.pkg.dev/google-samples/")
+    )
+    error_message = "Operators can choose their own deployment identity and region with the sample pair."
+  }
+}
+
 run "custom_service" {
   command = plan
   variables {
@@ -172,6 +192,22 @@ run "reject_foreign_revision" {
   expect_failures = [var.stable_revision]
 }
 
+run "reject_stable_without_candidate" {
+  command = plan
+  variables {
+    stable_image = "example.invalid/orders@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  }
+  expect_failures = [var.candidate_image]
+}
+
+run "reject_candidate_without_stable" {
+  command = plan
+  variables {
+    candidate_image = "example.invalid/orders@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  }
+  expect_failures = [var.candidate_image]
+}
+
 run "reject_same_content" {
   command = plan
   variables {
@@ -184,6 +220,7 @@ run "reject_same_content" {
 run "reject_unpinned_candidate_before_deployment" {
   command = plan
   variables {
+    stable_image    = "example.invalid/orders@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     candidate_image = "example.invalid/orders:latest"
   }
   expect_failures = [var.candidate_image]

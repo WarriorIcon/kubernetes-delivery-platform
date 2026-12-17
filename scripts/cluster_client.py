@@ -38,12 +38,8 @@ def verified():
 
 
 # Argo's controller label alone is shared by unrelated Applications.
-TRACKING = {
-    f"{kind}/{name}": f"{name}:{resource}:lab-dev/{name}"
-    for name in ("url-shortener", "http-service")
-    for kind, resource in (("deployment", "apps/Deployment"), ("service", "/Service"),
-                           ("hpa", "autoscaling/HorizontalPodAutoscaler"))
-}
+TRACKING = {"deployment": "apps/Deployment", "service": "/Service",
+            "hpa": "autoscaling/HorizontalPodAutoscaler"}
 
 
 def owned(kube, namespace, resource, manager):
@@ -52,7 +48,8 @@ def owned(kube, namespace, resource, manager):
     expected = resource.split("/")[1] + ":" + manager
     if manager == "argocd":
         fmt += ':{{index .metadata.annotations "argocd.argoproj.io/tracking-id"}}'
-        expected += ":" + TRACKING[resource]
+        kind, name = resource.split("/")
+        expected += f":{name}:{TRACKING[kind]}:{namespace}/{name}"
     actual = kube("-n", namespace, "get", resource, "--ignore-not-found", "-o", fmt).strip()
     if actual and actual != expected:
         raise SystemExit(f"Refusing unowned {namespace}/{resource}. Verify its labels and tracking ID.")

@@ -1,0 +1,24 @@
+# Default for a standalone chart preview. Pin the deployed image in the application's values.
+image: us-docker.pkg.dev/google-samples/containers/gke/hello-app@sha256:649188051906c9df7f87fb2ef04a21acbdb009c0877fa67b3132b83230411f6e
+runAsUser: 10001
+
+# Match the process's listening port. Clients always use the Service on 8080.
+containerPort: 8080
+readinessPath: /
+# Startup and liveness checks share this endpoint.
+livenessPath: /
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: 500m
+    memory: 192Mi
+
+# Public configuration only. Quote values so that booleans and numbers stay strings.
+env: {}
+# Set revision and enable podMetadata for APP_REVISION and POD_NAME.
+podMetadata: false
+# Optional secretFiles selects keys from an existing application-* Secret.
+# Keys are mounted read-only under /run/secrets using their original names.

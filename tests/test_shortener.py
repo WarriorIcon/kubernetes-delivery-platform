@@ -1,98 +1,59 @@
-"""Render both Argo CD source paths and exercise the in-cluster client offline."""
+"""Verify the optional PostgreSQL-backed release and its in-cluster client offline."""
 
 from contextlib import redirect_stdout
 from email.message import Message
+from importlib import import_module
 import io
 import json
 from pathlib import Path
-import shutil
 import subprocess
-import tempfile
 import unittest
 from unittest.mock import call, patch
 
 import yaml
 
-from deploy.probe import client
-
-
 DEPLOY = Path(__file__).resolve().parents[1] / "deploy"
-IMAGE = "ghcr.io/warrioricon/go-url-shortener"
-DIGEST = "sha256:" + "a" * 64
+EXAMPLE = DEPLOY / "applications/url-shortener"
+if not EXAMPLE.is_dir():
+    raise unittest.SkipTest("Optional shortener example excluded")
+
+client = import_module("deploy.applications.url-shortener.probe.client")
 PATH = "/r/aB0123-_cDeF"
 API_TARGET = {"apiVersion": "apps/v1", "kind": "Deployment", "name": "url-shortener"}
-
-
-def render(directory):
-    manifest = subprocess.check_output(["kubectl", "kustomize", str(directory)])
-    return list(yaml.safe_load_all(manifest))
 
 
 class ShortenerTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.probe = render(DEPLOY / "probe")
-        cls.releases = {}
-        with tempfile.TemporaryDirectory() as temp:
-            source = shutil.copytree(DEPLOY / "shortener", Path(temp) / "shortener")
-            for phase in ("a", "b"):
-                # Reproduce the Application's image substitution without changing the checkout.
-                overlay = source / phase / "kustomization.yaml"
-                config = yaml.safe_load(overlay.read_text())
-                config["images"] = [{"name": "shortener.invalid/required-digest", "newName": IMAGE, "digest": DIGEST}]
-                overlay.write_text(yaml.safe_dump(config))
-                cls.releases[phase] = render(overlay.parent)
+        client_yaml = subprocess.check_output(["kubectl", "kustomize", str(EXAMPLE / "probe")])
+        cls.probe = list(yaml.safe_load_all(client_yaml))
+        chart = DEPLOY / "charts/http-service"
+        args = ["helm", "template", "url-shortener", str(chart), "-n", "app-dev", "-f", str(EXAMPLE / "values.yaml")]
+        cls.releases = {
+            "a": list(yaml.safe_load_all(subprocess.check_output(args))),
+            "b": list(yaml.safe_load_all(subprocess.check_output(args + ["-f", str(EXAMPLE / "release-b.yaml")]))),
+        }
 
-    def test_only_the_api_internal_service_and_hpa_are_reconciled(self):
-        selector = {"app.kubernetes.io/name": "url-shortener"}
+    def test_only_the_http_service_is_reconciled(self):
         for release in self.releases.values():
             self.assertCountEqual([obj["kind"] for obj in release], ["Deployment", "Service", "HorizontalPodAutoscaler"])
             for obj in release:
-                self.assertEqual(obj["metadata"]["namespace"], "lab-dev")
+                self.assertEqual(obj["metadata"]["namespace"], "app-dev")
                 self.assertEqual(obj["metadata"]["name"], API_TARGET["name"])
-                self.assertEqual(obj["metadata"]["labels"]["app.kubernetes.io/managed-by"], "argocd")
-                self.assertNotIn("argocd.argoproj.io/sync-wave", obj["metadata"].get("annotations", {}))
-                spec = obj["spec"]
-                if obj["kind"] == "Service":
-                    self.assertEqual(spec["type"], "ClusterIP")
-                    self.assertEqual(spec["selector"], selector)
-                    self.assertEqual(spec["ports"][0]["port"], 8080)
-                    self.assertEqual(spec["ports"][0]["targetPort"], "http")
-                elif obj["kind"] == "Deployment":
-                    self.assertNotIn("replicas", spec)
-                    self.assertEqual(spec["selector"]["matchLabels"], selector)
-                    self.assertEqual(spec["strategy"]["rollingUpdate"], {"maxSurge": 1, "maxUnavailable": 0})
-                    self.assertGreater(spec["minReadySeconds"], 0)
-
-    def test_hpa_owns_replicas_and_stabilizes_scale_down_across_releases(self):
-        for release in self.releases.values():
             hpa = next(o for o in release if o["kind"] == "HorizontalPodAutoscaler")
-            self.assertEqual(hpa["apiVersion"], "autoscaling/v2")
-            spec = hpa["spec"]
-            self.assertEqual(spec["scaleTargetRef"], API_TARGET)
-            self.assertEqual((spec["minReplicas"], spec["maxReplicas"]), (2, 3))
-            self.assertEqual(spec["metrics"], [{
-                "type": "Resource",
-                "resource": {"name": "cpu", "target": {"type": "Utilization", "averageUtilization": 70}},
-            }])
-            self.assertEqual(spec["behavior"]["scaleDown"], {
-                "stabilizationWindowSeconds": 300,
-                "policies": [{"type": "Pods", "value": 1, "periodSeconds": 60}],
-            })
-            pod = next(o["spec"]["template"]["spec"] for o in release if o["kind"] == "Deployment")
-            [api] = pod["containers"]
-            self.assertEqual(api["resources"]["requests"], {"cpu": "100m", "memory": "128Mi"})
+            self.assertEqual(hpa["spec"]["scaleTargetRef"], API_TARGET)
 
     def test_optional_vpa_is_recommendation_only(self):
-        vpa = yaml.safe_load((DEPLOY / "recommendations/shortener-vpa.yaml").read_text())
+        vpa = yaml.safe_load((EXAMPLE / "vpa.yaml").read_text())
         self.assertEqual(vpa["apiVersion"], "autoscaling.k8s.io/v1")
         self.assertEqual(vpa["kind"], "VerticalPodAutoscaler")
-        self.assertEqual(vpa["metadata"]["namespace"], "lab-dev")
+        self.assertEqual(vpa["metadata"]["namespace"], "app-dev")
         self.assertEqual(vpa["metadata"]["name"], API_TARGET["name"])
         self.assertEqual(vpa["metadata"]["labels"]["app.kubernetes.io/managed-by"], "kdp-bootstrap")
         self.assertEqual(vpa["spec"], {"targetRef": API_TARGET, "updatePolicy": {"updateMode": "Off"}})
 
     def test_release_contract_and_database_access(self):
+        image = yaml.safe_load((EXAMPLE / "values.yaml").read_text())["image"]
         for phase, release in self.releases.items():
             template = next(o["spec"]["template"] for o in release if o["kind"] == "Deployment")
             self.assertEqual(template["metadata"]["labels"], {
@@ -100,8 +61,8 @@ class ShortenerTests(unittest.TestCase):
             })
             pod = template["spec"]
             [api] = pod["containers"]
-            self.assertEqual(api["name"], "shortener")
-            self.assertEqual(api["image"], IMAGE + "@" + DIGEST)
+            self.assertEqual(api["name"], "url-shortener")
+            self.assertEqual(api["image"], image)
             self.assertEqual(api["ports"], [{"name": "http", "containerPort": 8080}])
             self.assertEqual(api["livenessProbe"]["httpGet"]["path"], "/livez")
             self.assertEqual(api["readinessProbe"]["httpGet"]["path"], "/readyz")
@@ -109,17 +70,23 @@ class ShortenerTests(unittest.TestCase):
                                     api["lifecycle"]["preStop"]["sleep"]["seconds"], 25)
             env = {v["name"]: v.get("value", v.get("valueFrom")) for v in api["env"]}
             self.assertEqual(env["APP_REVISION"]["fieldRef"]["fieldPath"], "metadata.labels['app.kubernetes.io/version']")
+            self.assertEqual(env["POD_NAME"]["fieldRef"]["fieldPath"], "metadata.name")
             expected = "https://example.com" + (",https://example.org" if phase == "b" else "")
             self.assertEqual(env["ALLOWED_ORIGINS"], expected)
             self.assertEqual(env["ALLOW_ANY_HTTP_DESTINATION"], "false")
             self.assertEqual(env["CACHE_ENABLED"], "false")
-            self.assertEqual(env["DATABASE_HOST"], "postgres.lab-dev-db.svc.cluster.local")
+            self.assertEqual(env["DATABASE_HOST"], "postgres.data-dev.svc.cluster.local")
+            self.assertEqual(env["DATABASE_NAME"], "url_shortener")
+            self.assertEqual(env["DATABASE_USER"], "url_app")
             self.assertEqual(env["DATABASE_SSLMODE"], "verify-full")
             self.assertEqual(env["DATABASE_PASSWORD_FILE"], "/run/secrets/app_password")
             self.assertEqual(env["PGSSLROOTCERT"], "/run/secrets/ca.crt")
             [volume] = pod["volumes"]
-            self.assertEqual(volume["secret"]["secretName"], "shortener-db")
-            self.assertEqual({i["key"] for i in volume["secret"]["items"]}, {"app_password", "ca.crt"})
+            self.assertEqual(volume["secret"]["secretName"], "application-db")
+            self.assertEqual(volume["secret"]["defaultMode"], 0o440)
+            self.assertEqual(pod["securityContext"]["fsGroup"], pod["securityContext"]["runAsGroup"])
+            self.assertEqual(api["volumeMounts"], [{"name": volume["name"], "mountPath": "/run/secrets", "readOnly": True}])
+            self.assertEqual(volume["secret"]["items"], [{"key": k, "path": k} for k in ("app_password", "ca.crt")])
 
     def test_restricted_pods_have_requests_and_no_api_token(self):
         templates = [o["spec"]["template"] for r in self.releases.values() for o in r if o["kind"] == "Deployment"]
@@ -140,13 +107,14 @@ class ShortenerTests(unittest.TestCase):
         self.assertCountEqual([o["kind"] for o in self.probe], ["Pod", "ConfigMap"])
         objects = {o["kind"]: o for o in self.probe}
         for obj in self.probe:
-            self.assertEqual(obj["metadata"]["namespace"], "lab-dev")
+            self.assertEqual(obj["metadata"]["namespace"], "app-dev")
         probe = objects["Pod"]
         self.assertEqual(probe["metadata"]["name"], "probe")
         self.assertEqual(probe["metadata"]["labels"]["app.kubernetes.io/name"], "probe")
         self.assertRegex(probe["spec"]["containers"][0]["image"], r"@sha256:[a-f0-9]{64}$")
         self.assertEqual(probe["spec"]["volumes"][0]["configMap"]["name"], objects["ConfigMap"]["metadata"]["name"])
-        self.assertEqual(objects["ConfigMap"]["data"]["client.py"], (DEPLOY / "probe/client.py").read_text())
+        self.assertEqual(objects["ConfigMap"]["data"]["client.py"], (EXAMPLE / "probe/client.py").read_text())
+        self.assertEqual(client.SERVICE, "url-shortener.app-dev.svc.cluster.local")
 
 
 class ClientTests(unittest.TestCase):

@@ -9,7 +9,7 @@ from pathlib import Path
 import shutil
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import yaml
 
@@ -18,7 +18,11 @@ from scripts import release
 
 REPO = "https://github.com/example-owner/demo-platform.git"
 REVISION = "1" * 40
-PACKAGE = "example-owner/go-url-shortener"
+PACKAGE = "example-owner/orders"
+APP = "deploy/applications/orders"
+OVERLAY = "deploy/platform/overlays/orders"
+VALUES = "../../applications/orders/values.yaml"
+CANDIDATE = "../../applications/orders/release-b.yaml"
 DESCRIPTOR = {"digest": "sha256:" + "a" * 64}
 MANIFEST = {"schemaVersion": 2, "mediaType": release.MANIFESTS[0], "config": DESCRIPTOR, "layers": [DESCRIPTOR]}
 TOKEN = b'{"token":"anonymous-marker"}'
@@ -43,28 +47,36 @@ class ReleaseTests(unittest.TestCase):
         git = patch("scripts.release.subprocess.check_output", return_value=REVISION + "\n")
         self.head = git.start()
         self.addCleanup(git.stop)
-        self.sources = []
-        for name in release.SOURCES:
-            path = self.root.parent / "deploy/shortener" / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(name)
-            self.sources.append(path.read_bytes())
-        policy = self.root.parent / release.POLICY_DIR / "url-shortener.yaml"
-        policy.parent.mkdir(parents=True)
-        policy.write_bytes(b"shortener rules")
-        self.sources.append(policy.read_bytes())
-        self.body = json.dumps(MANIFEST).encode()
-        self.image = reference(self.body)
-        self.expected = {"repo": REPO, "image": self.image, "revision": REVISION}
         network = patch("scripts.release.http.client.HTTPSConnection")
         self.network = network.start()
         self.addCleanup(network.stop)
         self.response = self.network.return_value.getresponse.return_value
         self.response.status = 200
+        self.fixture()
+
+    def fixture(self, *, body=None, image=None, candidate=None, postgres=False):
+        """Build a synthetic orders checkout with only the reviewed release inputs."""
+        self.body = body or json.dumps(MANIFEST).encode()
+        self.image = image or reference(self.body)
+        self.expected = {
+            "repo": REPO, "revision": REVISION, "workload": "orders", "postgres": postgres,
+            "image": self.image, "candidate": candidate.get("image", self.image) if candidate is not None else None,
+        }
+        self.names = release.sources(self.root, self.expected)
+        self.sources = []
+        values = {f"{APP}/values.yaml": {"image": self.image}, f"{APP}/release-b.yaml": candidate}
+        for name in self.names:
+            path = self.root.parent / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(yaml.safe_dump(values[name]) if name in values else name)
+            self.sources.append(path.read_bytes())
         self.response.read.side_effect = [*self.sources, TOKEN, self.body]
 
+    def prepare(self):
+        return release.prepare(self.root, REPO, "orders")
+
     def test_separate_checkouts_never_reuse_a_release_lock(self):
-        release.prepare(self.root, REPO, self.image)
+        self.prepare()
         other = self.root.parent.parent / "other/infra"
         other.mkdir(parents=True)
         self.assertNotEqual(self.runtime, release.private_dir(other.parent))
@@ -72,8 +84,8 @@ class ReleaseTests(unittest.TestCase):
             release.load(other)
 
     def test_anonymous_verification_and_offline_load(self):
-        (self.root.parent / "deploy/shortener/unrelated.yaml").touch()
-        self.assertEqual(release.prepare(self.root, REPO, self.image), self.expected)
+        (self.root.parent / APP / "unrelated.yaml").touch()
+        self.assertEqual(self.prepare(), self.expected)
         self.assertEqual(self.head.call_args.args[0], ["git", "rev-parse", "--verify", "HEAD^{commit}"])
         self.assertEqual(self.head.call_args.kwargs["cwd"], self.root.parent)
         self.assertFalse(list(self.root.parent.rglob("release.json")))
@@ -83,10 +95,9 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(json.loads(self.lock.read_bytes()), self.expected)
         calls = self.network.return_value.request.call_args_list
         self.assertEqual(len(calls), len(self.sources) + 2)
-        for call, name in zip(calls[:-3], release.SOURCES, strict=True):
-            self.assertEqual(call.args, ("GET", f"/example-owner/demo-platform/{REVISION}/deploy/shortener/{name}"))
-        self.assertEqual(calls[-3].args, ("GET", f"/example-owner/demo-platform/{REVISION}/deploy/platform/network-policies/url-shortener.yaml"))
-        self.assertIn("scope=repository%3Aexample-owner%2Fgo-url-shortener%3Apull", calls[-2].args[1])
+        for request, name in zip(calls[:-2], self.names, strict=True):
+            self.assertEqual(request.args, ("GET", f"/example-owner/demo-platform/{REVISION}/{name}"))
+        self.assertIn("scope=repository%3Aexample-owner%2Forders%3Apull", calls[-2].args[1])
         self.assertTrue(all("Authorization" not in call.kwargs["headers"] for call in calls[:-1]))
         self.assertEqual(calls[-1].args[1], f"/v2/{PACKAGE}/manifests/{self.image.split('@')[1]}")
         self.assertEqual(calls[-1].kwargs["headers"]["Authorization"], "Bearer anonymous-marker")
@@ -97,25 +108,29 @@ class ReleaseTests(unittest.TestCase):
         self.network.assert_not_called()
 
     def test_existing_release_cannot_be_rebound(self):
-        release.prepare(self.root, REPO, self.image)
+        self.prepare()
         before = self.lock.stat()
         self.response.read.side_effect = [*self.sources, TOKEN, self.body]
-        release.prepare(self.root, REPO, self.image)
+        self.prepare()
         self.assertEqual(self.lock.stat().st_mtime_ns, before.st_mtime_ns)
         self.network.reset_mock()
         with self.assertRaises(SystemExit):
-            release.prepare(self.root, REPO, reference(b"other"))
+            release.prepare(self.root, "https://github.com/example-owner/other.git", "orders")
         self.assertEqual(release.load(self.root), self.expected)
+        self.fixture(image=reference(b"other"))
+        with self.assertRaises(SystemExit):
+            self.prepare()
+        self.fixture()
         self.head.return_value = "2" * 40
         with self.assertRaises(SystemExit):
-            release.prepare(self.root, REPO, self.image)
+            self.prepare()
         self.network.assert_not_called()
         self.assertEqual(json.loads(self.lock.read_bytes()), self.expected)
 
     def test_changed_checkout_during_verification_leaves_no_lock(self):
         self.head.side_effect = [REVISION, "2" * 40]
         with self.assertRaisesRegex(SystemExit, "HEAD changed"):
-            release.prepare(self.root, REPO, self.image)
+            self.prepare()
         self.assertFalse(self.lock.exists())
 
     @unittest.skipUnless(os.name == "posix", "Linux filesystem permissions and links")
@@ -123,18 +138,18 @@ class ReleaseTests(unittest.TestCase):
         self.runtime.parent.mkdir(parents=True)
         self.runtime.symlink_to(self.root)
         with self.assertRaises(SystemExit):
-            release.prepare(self.root, REPO, self.image)
+            self.prepare()
         self.runtime.unlink()
         self.runtime.mkdir()
         self.runtime.chmod(0o755)
         with self.assertRaises(SystemExit):
-            release.prepare(self.root, REPO, self.image)
+            self.prepare()
         self.network.assert_not_called()
         self.assertFalse(self.lock.exists())
 
     def argo_fixture(self):
         source = self.root.parent / "deploy/argocd"
-        shutil.copytree(Path(__file__).resolve().parents[1] / "deploy/argocd", source)
+        shutil.copytree(Path(__file__).resolve().parents[1] / "deploy/argocd", source, dirs_exist_ok=True)
         pins = yaml.safe_load((source / "upstream.yaml").read_text())
         names = ["crds/application-crd.yaml", "crds/applicationset-crd.yaml",
                  "crds/appproject-crd.yaml"]
@@ -151,42 +166,65 @@ class ReleaseTests(unittest.TestCase):
             release.stage_argo(self.root, self.expected)
         self.assertFalse(cache.exists())
 
-    def test_stateless_chart_uses_git_values_with_no_shortener_dependency(self):
-        chart = self.root.parent / "deploy/http-service"
-        shutil.copytree(Path(__file__).resolve().parents[1] / "deploy/http-service", chart)
-        self.assertCountEqual([p.relative_to(chart).as_posix() for p in chart.rglob("*") if p.is_file()],
-                              release.HTTP_SOURCES)
-        policy = self.root.parent / release.POLICY_DIR / "http-service.yaml"
-        policy.write_bytes(b"HTTP rules")
-        self.response.read.side_effect = [(chart / name).read_bytes() for name in release.HTTP_SOURCES] + [policy.read_bytes()]
-        lock = release.prepare(self.root, REPO, None, "http-service")
-        self.assertEqual(lock, {"repo": REPO, "revision": REVISION, "workload": "http-service"})
+    def test_one_pinned_image_needs_no_candidate_or_ghcr(self):
+        self.fixture(image="registry.example.org:5000/tenant/orders@" + DESCRIPTOR["digest"])
+        root = Path(__file__).resolve().parents[1]
+        chart = root / release.CHART
+        self.assertCountEqual(
+            [p.relative_to(root).as_posix() for p in chart.rglob("*") if p.is_file()],
+            [name for name in self.names if name.startswith(release.CHART + "/")],
+        )
+        self.assertIn(f"{OVERLAY}/kustomization.yaml", self.names)
+        self.assertIn("deploy/platform/base/kustomization.yaml", self.names)
+        self.assertNotIn(f"{APP}/release-b.yaml", self.names)
+        self.assertNotIn(f"{APP}/migrate.yaml", self.names)
+        self.assertNotIn(f"{OVERLAY}/postgres.yaml", self.names)
+        lock = self.prepare()
+        self.assertEqual(lock, self.expected)
         self.assertEqual(release.load(self.root), lock)
         self.assertEqual({c.args[0] for c in self.network.call_args_list}, {"raw.githubusercontent.com"})
-        with self.assertRaises(SystemExit):
-            release.prepare(self.root, REPO, self.image)
         cache = self.argo_fixture()
         with redirect_stdout(io.StringIO()):
             release.stage_argo(self.root, lock)
         release.stage_argo(self.root, lock, check=True)
         app = yaml.safe_load((cache / "application.yaml").read_text())
-        self.check_network(cache, "http-service", ["lab-dev"])
-        self.assertEqual(app["metadata"]["name"], "http-service")
-        git = app["spec"]["source"]
-        self.assertEqual(git, {"repoURL": REPO, "targetRevision": REVISION, "path": "deploy/http-service",
-                               "helm": {"valueFiles": ["values.yaml"]}})
-        for filename, value in (("promote.yaml", "release-b.yaml"), ("rollback.yaml", "values.yaml")):
-            ops = yaml.safe_load((cache / filename).read_text())
-            self.assertEqual(ops[-2], {"op": "test", "path": "/spec/source", "value": git})
-            self.assertEqual(ops[-1], {"op": "replace", "path": "/spec/source/helm/valueFiles", "value": [value]})
-            git["helm"]["valueFiles"] = [value]
+        self.check_network(cache, ["app-dev"])
+        self.assertEqual(app["metadata"]["name"], "orders")
+        self.assertEqual(app["spec"]["source"], {
+            "repoURL": REPO, "targetRevision": REVISION, "path": "deploy/charts/http-service",
+            "helm": {"valueFiles": [VALUES]},
+        })
+        for path in ("promote.yaml", "rollback.yaml"):
+            self.assertFalse((cache / path).exists())
+
+    @patch("scripts.release._verify_image")
+    def test_distinct_ghcr_images_are_each_verified(self, verify):
+        other = "ghcr.io/demo/preview@" + DESCRIPTOR["digest"]
+        self.fixture(candidate={"image": other})
+        self.assertEqual(self.prepare(), self.expected)
+        self.assertEqual(verify.call_count, 2)
+        verify.assert_has_calls([call(PACKAGE, self.image.split("@")[1]),
+                                 call("demo/preview", DESCRIPTOR["digest"])], any_order=True)
+
+    def test_migration_and_database_policy_must_be_enabled_together(self):
+        self.fixture(postgres=True)
+        for name in (f"{APP}/migrate.yaml", f"{OVERLAY}/postgres.yaml"):
+            path = self.root.parent / name
+            path.unlink()
+            with self.subTest(missing=name), self.assertRaises(SystemExit):
+                self.prepare()
+            path.write_text(name)
+        self.network.assert_not_called()
 
     def test_unknown_workload_rejected_before_network(self):
-        with self.assertRaises(SystemExit):
-            release.prepare(self.root, REPO, self.image, "../other")
+        for name in ("../other", "invalid_name", "network-policy", "http-client", "kubernetes",
+                     "probe", "a" * 54, "0app", "orders-", "not-present"):
+            with self.subTest(name=name), self.assertRaises(SystemExit):
+                release.prepare(self.root, REPO, name)
         self.network.assert_not_called()
 
     def test_stage_and_recheck_without_overwriting(self):
+        self.fixture(candidate={"env": {"MODE": "preview"}})
         cache = self.argo_fixture()
         with redirect_stdout(io.StringIO()):
             release.stage_argo(self.root, self.expected)
@@ -203,6 +241,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(path.read_text(), "manual change")
 
     def test_check_rejects_changed_or_missing_manifests_without_fetching(self):
+        self.fixture(candidate={"env": {"MODE": "preview"}})
         cache = self.argo_fixture()
         with redirect_stdout(io.StringIO()):
             release.stage_argo(self.root, self.expected)
@@ -217,12 +256,13 @@ class ReleaseTests(unittest.TestCase):
         self.network.assert_not_called()
 
     def test_wrong_policy_stops_before_release_lock(self):
-        self.response.read.side_effect = [*self.sources[:-1], b"different policy"]
+        self.sources[self.names.index(f"{OVERLAY}/kustomization.yaml")] = b"different policy"
+        self.response.read.side_effect = self.sources
         with self.assertRaisesRegex(SystemExit, "network policies"):
-            release.prepare(self.root, REPO, self.image)
+            self.prepare()
         self.assertFalse(self.lock.exists())
 
-    def check_network(self, cache, workload, namespaces):
+    def check_network(self, cache, namespaces):
         project = yaml.safe_load((cache / "network-project.yaml").read_text())
         app = yaml.safe_load((cache / "network-application.yaml").read_text())
         cluster = yaml.safe_load((cache / "cluster.yaml").read_text())
@@ -242,41 +282,48 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(spec["project"], project["metadata"]["name"])
         self.assertEqual(spec["destination"], project["spec"]["destinations"][0])
         self.assertEqual(spec["source"], {
-            "repoURL": REPO, "targetRevision": REVISION, "path": "deploy/platform/network-policies",
-            "directory": {"include": workload + ".yaml"},
+            "repoURL": REPO, "targetRevision": REVISION, "path": OVERLAY,
         })
         self.assertEqual(spec["syncPolicy"]["automated"], {"selfHeal": True, "prune": False})
         self.assertIn("FailOnSharedResource=true", spec["syncPolicy"]["syncOptions"])
 
     def test_scoped_project_and_release_a(self):
+        self.fixture(postgres=True)
+        for item in (f"{APP}/migrate.yaml", f"{OVERLAY}/postgres.yaml", "deploy/database/postgres.yaml",
+                     "deploy/database/pg_hba.conf"):
+            self.assertIn(item, self.names)
+        lock = self.prepare()
+        self.assertTrue(lock["postgres"])
         cache = self.argo_fixture()
         with redirect_stdout(io.StringIO()):
-            release.stage_argo(self.root, self.expected)
-        self.check_network(cache, "url-shortener", ["lab-dev", "lab-dev-db"])
+            release.stage_argo(self.root, lock)
+        self.check_network(cache, ["app-dev", "data-dev"])
         project = yaml.safe_load((cache / "project.yaml").read_text())
         app = yaml.safe_load((cache / "application.yaml").read_text())
         self.assertEqual(app["metadata"]["labels"]["app.kubernetes.io/managed-by"], "kdp-bootstrap")
         spec = app["spec"]
         self.assertEqual(spec["source"], {
-            "repoURL": REPO, "targetRevision": REVISION, "path": "deploy/shortener/a",
-            "kustomize": {"images": ["shortener.invalid/required-digest=" + self.image]},
+            "repoURL": REPO, "targetRevision": REVISION, "path": "deploy/charts/http-service",
+            "helm": {"valueFiles": [VALUES]},
         })
         self.assertTrue(spec["syncPolicy"]["automated"]["selfHeal"])
         self.assertEqual(project["metadata"]["name"], spec["project"])
         self.assertEqual(project["spec"]["sourceRepos"], [REPO])
         self.assertEqual(project["spec"]["destinations"], [spec["destination"]])
-        self.assertEqual(spec["destination"], {"namespace": "lab-dev", "server": "https://kubernetes.default.svc"})
+        self.assertEqual(spec["destination"], {"namespace": "app-dev", "server": "https://kubernetes.default.svc"})
         self.assertEqual(project["spec"]["clusterResourceBlacklist"], [{"group": "*", "kind": "*"}])
         self.assertEqual(project["spec"]["namespaceResourceWhitelist"],
                          [{"group": "apps", "kind": "Deployment"}, {"group": "", "kind": "Service"},
                           {"group": "autoscaling", "kind": "HorizontalPodAutoscaler"}])
 
-    def test_promotion_and_rollback_require_the_reviewed_source_then_only_change_path(self):
+    def test_promotion_and_rollback_require_the_reviewed_source_then_only_change_values(self):
+        self.fixture(candidate={"env": {"MODE": "preview"}})
+        self.assertEqual(self.prepare()["candidate"], self.image)
         cache = self.argo_fixture()
         with redirect_stdout(io.StringIO()):
             release.stage_argo(self.root, self.expected)
         spec = yaml.safe_load((cache / "application.yaml").read_text())["spec"]
-        for name, phase in (("promote.yaml", "b"), ("rollback.yaml", "a")):
+        for name, values in (("promote.yaml", [VALUES, CANDIDATE]), ("rollback.yaml", [VALUES])):
             ops = yaml.safe_load((cache / name).read_text())
             self.assertEqual([op["op"] for op in ops], ["test"] * 4 + ["replace"])
             self.assertEqual({op["path"]: op["value"] for op in ops[:-1]}, {
@@ -284,29 +331,64 @@ class ReleaseTests(unittest.TestCase):
                 "/spec/project": spec["project"], "/spec/destination": spec["destination"],
                 "/spec/source": spec["source"],
             })
-            self.assertEqual(ops[-1]["path"], "/spec/source/path")
-            self.assertEqual(ops[-1]["value"], "deploy/shortener/" + phase)
-            spec["source"]["path"] = ops[-1]["value"]
+            self.assertEqual(ops[-1]["path"], "/spec/source/helm/valueFiles")
+            self.assertEqual(ops[-1]["value"], values)
+            spec["source"]["helm"]["valueFiles"] = values
+
+    def test_repin_changes_only_the_revision_of_the_expected_application(self):
+        self.argo_fixture()
+        with redirect_stdout(io.StringIO()):
+            release.stage_argo(self.root, self.expected)
+        previous = "2" * 40
+        diff = f"{APP}/values.yaml"
+        tree = f"100644 blob {REVISION}\t{diff}"
+        self.head.side_effect = [diff, tree, diff, tree]
+        for target, path in (("network", OVERLAY), ("workload", release.CHART)):
+            ops = release.revision_patch(self.root, self.expected, previous, target)
+            self.assertEqual(ops[-2]["value"]["targetRevision"], previous)
+            self.assertEqual(ops[-2]["value"]["path"], path)
+            self.assertEqual(ops[-1], {"op": "replace", "path": "/spec/source/targetRevision", "value": REVISION})
+        for unsafe in ("", tree.replace("100644", "120000"), tree.replace("values.yaml", "release-b.yaml")):
+            self.head.side_effect = [diff, unsafe]
+            with self.assertRaises(SystemExit):
+                release.check_update(self.root, self.expected, previous)
+        self.head.side_effect = None
+        self.head.return_value = diff
+        with self.assertRaises(SystemExit):
+            release.revision_patch(self.root, dict(self.expected, postgres=True), previous, "workload")
+        for other in ("", "scripts/dev.py", "deploy/applications/other/values.yaml", "deploy/platform/base/extra.yaml"):
+            self.head.return_value = other
+            with self.assertRaises(SystemExit):
+                release.revision_patch(self.root, self.expected, previous, "workload")
 
     def test_malformed_inputs_stop_before_network(self):
-        for repo, image in [
-            (REPO[:-4], self.image), (REPO + "?token=marker", self.image),
-            ("https://github.com/../demo.git", self.image), ("https://other.invalid/x/y.git", self.image),
-            (REPO, self.image.replace("shortener", "anything")), (REPO, self.image.upper()),
-            (REPO, self.image[:-1]), (REPO, "ghcr.io/example/go-url-shortener:latest"),
-        ]:
+        for repo in (REPO[:-4], REPO + "?token=marker", "https://github.com/../demo.git",
+                     "https://other.invalid/x/y.git"):
             with self.subTest(repo=repo), self.assertRaises(SystemExit):
-                release.prepare(self.root, repo, image)
+                release.prepare(self.root, repo, "orders")
         self.head.return_value = "main"
         with self.assertRaises(SystemExit):
-            release.prepare(self.root, REPO, self.image)
+            self.prepare()
+        self.network.assert_not_called()
+        self.assertFalse(self.lock.exists())
+
+    def test_both_images_require_a_digest_before_any_network_access(self):
+        for name in ("values.yaml", "release-b.yaml"):
+            path = self.root.parent / APP / name
+            for image in [self.image.upper(), self.image[:-1], "ghcr.io/example/orders:latest",
+                          self.image.replace("orders", "../orders"), None]:
+                path.write_text(yaml.safe_dump({"image": image}))
+                with self.subTest(file=name, image=image), self.assertRaises(SystemExit):
+                    self.prepare()
+            path.write_text(yaml.safe_dump({"image": self.image}))
         self.network.assert_not_called()
         self.assertFalse(self.lock.exists())
 
     def test_offline_lock_requires_exact_fields_current_revision_and_private_mode(self):
         self.runtime.mkdir(mode=0o700, parents=True)
         for invalid in [{}, [], {**self.expected, "extra": True}, {**self.expected, "revision": "2" * 40},
-                        {**self.expected, "image": "latest"}, {**self.expected, "repo": None}]:
+                        {**self.expected, "image": "latest"}, {**self.expected, "repo": None},
+                        {**self.expected, "postgres": True}, {**self.expected, "candidate": self.image}]:
             self.lock.write_text(json.dumps(invalid))
             self.lock.chmod(0o600)
             with self.assertRaises(SystemExit):
@@ -324,13 +406,13 @@ class ReleaseTests(unittest.TestCase):
                 {**DESCRIPTOR, "platform": {"os": "linux", "architecture": arch}},
             ]}
             body = json.dumps(index).encode()
-            self.response.read.side_effect = [*self.sources, TOKEN, body]
+            self.fixture(body=body)
             if arch == "arm64":
                 with self.assertRaises(SystemExit):
-                    release.prepare(self.root, REPO, reference(body))
+                    self.prepare()
                 self.assertFalse(self.lock.exists())
             else:
-                self.assertEqual(release.prepare(self.root, REPO, reference(body))["image"], reference(body))
+                self.assertEqual(self.prepare()["image"], reference(body))
 
     def test_source_mismatch_registry_errors_and_digest_mismatch_leave_no_lock(self):
         for replies in ([b"mismatch"], [*self.sources, TOKEN, b'{}'], [*self.sources, b'{}'],
@@ -338,7 +420,7 @@ class ReleaseTests(unittest.TestCase):
             self.response.read.side_effect = replies
             log = io.StringIO()
             with redirect_stdout(log), redirect_stderr(log), self.assertRaises(SystemExit) as exc:
-                release.prepare(self.root, REPO, self.image)
+                self.prepare()
             self.assertNotIn("anonymous-marker", str(exc.exception))
             self.assertEqual(log.getvalue(), "")
             self.assertFalse(self.lock.exists())
@@ -347,7 +429,7 @@ class ReleaseTests(unittest.TestCase):
         redirect = Mock(status=302)
         self.network.return_value.getresponse.side_effect = [self.response] * (len(self.sources) + 1) + [redirect]
         with self.assertRaises(SystemExit):
-            release.prepare(self.root, REPO, self.image)
+            self.prepare()
         redirect.read.assert_not_called()
         self.assertFalse(self.lock.exists())
 
@@ -356,5 +438,5 @@ class ReleaseTests(unittest.TestCase):
         self.network.return_value.getresponse.side_effect = [
             TimeoutError(), *([self.response] * (len(self.sources) + 2))
         ]
-        self.assertEqual(release.prepare(self.root, REPO, self.image), self.expected)
+        self.assertEqual(self.prepare(), self.expected)
         sleep.assert_called_once_with(1)

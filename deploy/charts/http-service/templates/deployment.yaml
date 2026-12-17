@@ -1,0 +1,130 @@
+{{- if not (regexMatch "^[a-z]([-a-z0-9]*[a-z0-9])?$" .Release.Name) }}
+{{- fail "Use a lowercase DNS label beginning with a letter as the release name." }}
+{{- end }}
+{{- $requests := .Values.resources.requests }}
+{{- $limits := .Values.resources.limits }}
+{{- if or (gt (trimSuffix "m" $requests.cpu | int) (trimSuffix "m" $limits.cpu | int)) (gt (trimSuffix "Mi" $requests.memory | int) (trimSuffix "Mi" $limits.memory | int)) }}
+{{- fail "CPU and memory requests must fit their limits." }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name | quote }}
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    app.kubernetes.io/name: {{ .Release.Name | quote }}
+    app.kubernetes.io/managed-by: argocd
+spec:
+  # The HPA owns replicas across releases.
+  minReadySeconds: 5
+  progressDeadlineSeconds: 600
+  revisionHistoryLimit: 3
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ .Release.Name | quote }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ .Release.Name | quote }}
+        {{- with .Values.revision }}
+        app.kubernetes.io/version: {{ . | quote }}
+        {{- end }}
+    spec:
+      serviceAccountName: runtime
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 35
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: {{ .Values.runAsUser | int }}
+        runAsGroup: {{ .Values.runAsUser | int }}
+        {{- if .Values.secretFiles }}
+        fsGroup: {{ .Values.runAsUser | int }}
+        {{- end }}
+        seccompProfile:
+          type: RuntimeDefault
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ .Release.Name | quote }}
+      containers:
+        - name: {{ .Release.Name | quote }}
+          image: {{ .Values.image | quote }}
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: {{ .Values.containerPort | int }}
+          securityContext:
+            privileged: false
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          {{- if or .Values.podMetadata .Values.env }}
+          env:
+            {{- if .Values.podMetadata }}
+            - name: APP_REVISION
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.labels['app.kubernetes.io/version']
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            {{- end }}
+            {{- range $key, $value := .Values.env }}
+            - name: {{ $key | quote }}
+              value: {{ $value | quote }}
+            {{- end }}
+          {{- end }}
+          {{- if .Values.secretFiles }}
+          volumeMounts:
+            - name: application-files
+              mountPath: /run/secrets
+              readOnly: true
+          {{- end }}
+          startupProbe:
+            httpGet:
+              path: {{ .Values.livenessPath | quote }}
+              port: http
+            periodSeconds: 2
+            failureThreshold: 15
+          livenessProbe:
+            httpGet:
+              path: {{ .Values.livenessPath | quote }}
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 2
+          readinessProbe:
+            httpGet:
+              path: {{ .Values.readinessPath | quote }}
+              port: http
+            periodSeconds: 3
+            timeoutSeconds: 3
+            failureThreshold: 2
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 5
+      {{- with .Values.secretFiles }}
+      volumes:
+        - name: application-files
+          secret:
+            secretName: {{ .name | quote }}
+            defaultMode: 0440
+            items:
+              {{- range .keys }}
+              - key: {{ . | quote }}
+                path: {{ . | quote }}
+              {{- end }}
+      {{- end }}

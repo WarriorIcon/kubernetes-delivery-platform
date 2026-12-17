@@ -1,4 +1,4 @@
-# Template. Release preparation adds lab-dev-db only for the Go workload.
+# Template. Release preparation adds data-dev only for PostgreSQL.
 # No token or kubeconfig is stored here.
 # The controller uses its projected in-cluster service account and namespaced RBAC.
 apiVersion: v1
@@ -11,6 +11,6 @@ metadata:
 stringData:
   name: in-cluster
   server: https://kubernetes.default.svc
-  namespaces: lab-dev
+  namespaces: app-dev
   clusterResources: "false"
   config: "{}"

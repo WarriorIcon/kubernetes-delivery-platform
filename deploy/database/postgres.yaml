@@ -2,7 +2,7 @@ apiVersion: v1
 kind: Service
 metadata:
   name: postgres
-  namespace: lab-dev-db
+  namespace: data-dev
   labels:
     app.kubernetes.io/managed-by: kdp-bootstrap
 spec:
@@ -18,7 +18,7 @@ apiVersion: apps/v1
 kind: StatefulSet
 metadata:
   name: postgres
-  namespace: lab-dev-db
+  namespace: data-dev
   labels:
     app.kubernetes.io/managed-by: kdp-bootstrap
 spec:
@@ -63,8 +63,9 @@ spec:
             # initdb needs an empty directory owned by postgres below the volume root.
             - name: PGDATA
               value: /var/lib/postgresql/data/pgdata
+            # The bootstrap uses the database name declared by the migration Job.
             - name: POSTGRES_DB
-              value: url_shortener
+              value: "${DATABASE_NAME}"
             - name: POSTGRES_PASSWORD_FILE
               value: /run/secrets/postgres_password
           ports:
@@ -81,13 +82,13 @@ spec:
           # The temporary server during initdb accepts only local socket connections.
           startupProbe:
             exec:
-              command: [pg_isready, -h, "127.0.0.1", -U, postgres, -d, url_shortener]
+              command: [pg_isready, -h, "127.0.0.1", -U, postgres, -d, "${DATABASE_NAME}"]
             periodSeconds: 3
             timeoutSeconds: 3
             failureThreshold: 60
           readinessProbe:
             exec:
-              command: [pg_isready, -h, "127.0.0.1", -U, postgres, -d, url_shortener]
+              command: [pg_isready, -h, "127.0.0.1", -U, postgres, -d, "${DATABASE_NAME}"]
             periodSeconds: 5
             timeoutSeconds: 3
           volumeMounts:

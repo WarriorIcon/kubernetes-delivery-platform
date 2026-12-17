@@ -10,7 +10,7 @@ variable "project_id" {
 }
 
 variable "enable_database_namespace" {
-  description = "Create a separate restricted namespace and storage quota for an in-cluster database."
+  description = "Create a separate restricted namespace for an in-cluster database."
   type        = bool
   default     = false
   nullable    = false

@@ -1,0 +1,25 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: client-to-http
+  namespace: app-dev
+  labels:
+    app.kubernetes.io/managed-by: argocd
+spec:
+  podSelector:
+    matchLabels:
+      # The overlay must select one workload. Never open the whole namespace.
+      app.kubernetes.io/name: REPLACE_WITH_WORKLOAD
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: app-dev
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: http-client
+      # Resolve the chart's named port even when the container listens on a custom port.
+      ports:
+        - protocol: TCP
+          port: http

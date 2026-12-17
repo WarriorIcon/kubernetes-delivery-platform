@@ -10,7 +10,7 @@ spec:
     - https://github.com/WarriorIcon/kubernetes-delivery-platform.git
   destinations:
     - server: https://kubernetes.default.svc
-      namespace: lab-dev
+      namespace: app-dev
   clusterResourceBlacklist:
     - group: "*"
       kind: "*"

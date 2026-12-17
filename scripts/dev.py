@@ -223,7 +223,7 @@ def inputs(root, layer, project, bucket):
             values["kubeconfig_path"], project, values["location"], output(previous, "cluster_name")
         )
         # Bind namespace creation to the reviewed release, including saved-plan checks.
-        values["enable_database_namespace"] = load(root).get("workload", "url-shortener") == "url-shortener"
+        values["enable_database_namespace"] = load(root)["postgres"]
     return values
 
 
@@ -302,6 +302,23 @@ def check_run_plan(path, saved, project, plan, revisions, retire_phase):
         raise SystemExit("No Cloud Run changes to apply. Inspect the current service and traffic.")
 
 
+def check_namespace_deletions(changes, database):
+    """Never approve deletion of a namespace outside the inspected installation."""
+    allowed = {"app-dev", "data-dev"} if database else {"app-dev"}
+    for item in changes:
+        change = item["change"]
+        if item["type"] != "kubernetes_namespace_v1" or "delete" not in change["actions"]:
+            continue
+        before = change.get("before") or {}
+        metadata = before.get("metadata")
+        if not isinstance(metadata, list) or len(metadata) != 1 or not isinstance(metadata[0], dict):
+            raise SystemExit("Missing namespace identity in the saved plan. Stop before deletion.")
+        namespace = metadata[0].get("name")
+        if (namespace not in allowed or before.get("id") != namespace
+                or item.get("address") != f'module.baseline["{namespace}"].kubernetes_namespace_v1.workload'):
+            raise SystemExit("Unrecognized namespace deletion. Review the previous installation and its inventory.")
+
+
 def check_layer(root, layer, project, bucket, plan=None, revisions=(), retire_phase=None):
     """Recheck the generated inputs and their sources before using a saved plan."""
     path = root / "live/dev" / layer
@@ -332,6 +349,7 @@ def check_layer(root, layer, project, bucket, plan=None, revisions=(), retire_ph
             if layer == "cluster":
                 check_platform_retired(root, bucket)
             else:
+                check_namespace_deletions(saved.get("resource_changes", []), expected.get("enable_database_namespace") is True)
                 check_retirement(root)
 
 

@@ -1,21 +1,21 @@
-# Input to the private operator. Both placeholders must be resolved before applying.
+# Filled by make release-ready at a published commit.
 apiVersion: argoproj.io/v1alpha1
 kind: Application
 metadata:
-  name: url-shortener
+  name: REPLACE_WITH_WORKLOAD
   namespace: argocd
 spec:
   project: delivery
   source:
     repoURL: https://github.com/WarriorIcon/kubernetes-delivery-platform.git
     targetRevision: REPLACE_WITH_REVIEWED_COMMIT
-    path: deploy/shortener/a
-    kustomize:
-      images:
-        - shortener.invalid/required-digest=REPLACE_WITH_REVIEWED_IMAGE
+    path: deploy/charts/http-service
+    helm:
+      valueFiles:
+        - ../../applications/REPLACE_WITH_WORKLOAD/values.yaml
   destination:
     server: https://kubernetes.default.svc
-    namespace: lab-dev
+    namespace: app-dev
   syncPolicy:
     automated:
       selfHeal: true

@@ -29,8 +29,11 @@ echo "Verified Argo CD chart $version and its namespace restrictions."
 
 # Install on a clean baseline. The workload is a separate operator decision.
 source scripts/cluster.sh
+# Only the operator creates deny rules, quotas and observer Roles. No application runs yet.
+kdev create -k deploy/platform/namespaces/app-dev
+if [[ $storage == postgres ]]; then kdev create -k deploy/platform/namespaces/data-dev; fi
 check_baseline
-if [[ $workload == url-shortener ]]; then kdev get storageclass standard-rwo; fi
+if [[ $storage == postgres ]]; then kdev get storageclass standard-rwo; fi
 kdev create namespace argocd
 kdev create -f "$argo/application-crd.yaml" \
   -f "$argo/applicationset-crd.yaml" -f "$argo/appproject-crd.yaml"
@@ -38,7 +41,7 @@ kdev wait --for=condition=Established --timeout=90s \
   crd/{applications,applicationsets,appprojects}.argoproj.io
 kdev create -f deploy/argocd/access.yaml
 kdev create -f deploy/argocd/network-access.yaml
-if [[ $workload == url-shortener ]]; then kdev create -f deploy/argocd/network-db-access.yaml; fi
+if [[ $storage == postgres ]]; then kdev create -f deploy/argocd/network-db-access.yaml; fi
 kdev create -f "$argo/cluster.yaml"
 helm install "${args[@]}" --wait --timeout 12m \
   --kubeconfig "$KUBECONFIG" --kube-context "$ctx" --kube-apiserver "$server"

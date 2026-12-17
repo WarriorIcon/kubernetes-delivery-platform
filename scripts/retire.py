@@ -5,37 +5,34 @@ import sys
 
 
 if __package__:
+    from . import release
     from .cluster_client import owned
 else:
+    import release
     from cluster_client import owned
 
-APP, DB = "lab-dev", "lab-dev-db"
+APP, DB = "app-dev", "data-dev"
 ARGO = "applications.argoproj.io"
 VPA = "verticalpodautoscalers.autoscaling.k8s.io"
 CLAIM = "data-postgres-0"
 MANAGER = "kdp-bootstrap"
 OWNER = "app.kubernetes.io/managed-by"
 POLICY_APP = "network-policy"
-POLICIES = {
-    "url-shortener": {(APP, "probe-to-api"), (DB, "api-to-database"), (DB, "migrate-to-database")},
-    "http-service": {(APP, "client-to-http")},
-}
+DB_POLICIES = {(DB, "api-to-database"), (DB, "migrate-to-database")}
 
 
 def managed_resources(name):
     return tuple((APP, kind + "/" + name, "argocd") for kind in ("hpa", "deployment", "service"))
 
 
-WORKLOADS = managed_resources("url-shortener") + (
-    (APP, "pod/probe", MANAGER),
-    (APP, "configmap/probe-client", MANAGER),
+DATABASE = (
     (DB, "job/migrate", MANAGER),
     (DB, "statefulset/postgres", MANAGER),
     (DB, "service/postgres", MANAGER),
 )
 SECRETS = (
-    (APP, "secret/shortener-db", MANAGER),
-    (DB, "secret/shortener-db", MANAGER),
+    (APP, "secret/application-db", MANAGER),
+    (DB, "secret/application-db", MANAGER),
     (DB, "secret/postgres-server", MANAGER),
 )
 INVENTORY = "horizontalpodautoscalers,deployments,replicasets,statefulsets,daemonsets,replicationcontrollers,cronjobs,jobs,pods,services,pvc"
@@ -52,21 +49,9 @@ def _matches_source(source, name, workload, lock):
     # Only A and B from the reviewed commit are valid teardown targets.
     base = {"repoURL": lock["repo"], "targetRevision": lock["revision"]}
     if name == POLICY_APP:
-        # Argo CD may serialize empty Jsonnet options and the default recursion flag.
-        directory = dict(source.get("directory", {}))
-        if directory.get("jsonnet") == {}:
-            directory.pop("jsonnet")
-        if directory.get("recurse") is False:
-            directory.pop("recurse")
-        return {**source, "directory": directory} == {
-            **base, "path": "deploy/platform/network-policies", "directory": {"include": workload + ".yaml"}
-        }
-    if workload == "http-service":
-        return any(source == {**base, "path": "deploy/http-service", "helm": {"valueFiles": [filename]}}
-                   for filename in ("values.yaml", "release-b.yaml"))
-    image = "shortener.invalid/required-digest=" + lock["image"]
-    return any(source == {**base, "path": "deploy/shortener/" + phase, "kustomize": {"images": [image]}}
-               for phase in ("a", "b"))
+        return source == {**base, "path": f"{release.OVERLAYS}/{workload}"}
+    return any(source == {**base, "path": release.CHART, "helm": {"valueFiles": release.value_files(workload, phase)}}
+               for phase in (("a", "b") if lock["candidate"] else ("a",)))
 
 
 def _check_applications(kube, workload, lock):
@@ -89,8 +74,11 @@ def _check_applications(kube, workload, lock):
     return names
 
 
-def _policies(kube, workload=None):
-    """Keep Terraform's default deny. Refuse to remove any unrecognized exceptions."""
+def _policies(kube, lock=None):
+    """Keep the operator baseline and refuse to remove unrecognized exceptions."""
+    allowed = {(APP, "client-to-http")} if lock else set()
+    if lock and lock["postgres"]:
+        allowed.update(DB_POLICIES)
     found = []
     for namespace in (APP, DB):
         rows = json.loads(kube("-n", namespace, "get", "networkpolicies.networking.k8s.io", "-o", "json"))
@@ -100,7 +88,7 @@ def _policies(kube, workload=None):
             if name == "default-deny-ingress":
                 continue
             tracking = f"{POLICY_APP}:networking.k8s.io/NetworkPolicy:{namespace}/{name}"
-            if ((namespace, name) not in POLICIES.get(workload, ())
+            if ((namespace, name) not in allowed
                     or meta.get("namespace") != namespace or meta.get("labels", {}).get(OWNER) != "argocd"
                     or meta.get("annotations", {}).get("argocd.argoproj.io/tracking-id") != tracking):
                 raise SystemExit(f"Review remaining NetworkPolicy {namespace}/{name} and its tracking ID.")
@@ -179,41 +167,40 @@ def retire(kube, project, lock):
     """Stop reconciliation, wait for dependent pods, then retire the single-use claim."""
     if not sys.stdin.isatty() or not project:
         raise SystemExit("Workload retirement requires a project and an interactive terminal.")
-    workload = lock.get("workload", "url-shortener")
-    if workload not in POLICIES:
-        raise SystemExit("Unexpected workload. Inspect the release lock.")
-    shortener = workload == "url-shortener"
-    resources = WORKLOADS + SECRETS if shortener else managed_resources(workload)
+    workload = lock["workload"]
+    release.app_dir(workload)
+    postgres = lock["postgres"]
+    resources = managed_resources(workload) + (DATABASE if postgres else ())
     print("Retiring", workload, "in project", project)
-    if shortener:
-        print("Deleting data-postgres-0 permanently destroys all links and the underlying disk.")
+    if postgres:
+        print("Deleting data-postgres-0 permanently destroys the database and the underlying disk.")
     if input("Type the dev project ID to confirm permanent deletion: ") != project:
         raise SystemExit("Cancelled.")
 
     _check_vpa(kube)
     apps = _check_applications(kube, workload, lock)
-    _policies(kube, workload)
+    _policies(kube, lock)
 
     # Inspect all named targets before the first deletion. Check ownership again at each step.
-    if shortener:
+    if postgres:
         storage = _storage(kube)
     else:
         _check_inventory(kube, DB)
-    for target in resources:
+    for target in resources + (SECRETS if postgres else ()):
         owned(kube, *target)
     for name in (workload, POLICY_APP):
         if name in apps:
             _delete(kube, "argocd", ARGO + "/" + name, cascade="orphan")
     if _applications(kube):
         raise SystemExit("Argo CD still has an Application. Stop before removing workloads.")
-    for namespace, resource, manager in (WORKLOADS if shortener else resources):
+    for namespace, resource, manager in resources:
         if namespace == DB and resource == "job/migrate":
             _check_inventory(kube, APP)
         if owned(kube, namespace, resource, manager):
             _delete(kube, namespace, resource)
-    for namespace, resource in _policies(kube, workload):
+    for namespace, resource in _policies(kube, lock):
         _delete(kube, namespace, resource)
-    if not shortener:
+    if not postgres:
         assert_retired(kube)
         print("HTTP workload retired.")
         return
@@ -237,8 +224,6 @@ def retire(kube, project, lock):
 
 if __name__ == "__main__":
     from cluster_client import verified
-
-    import release
 
     root, kube = verified()
     lock = release.load(root)

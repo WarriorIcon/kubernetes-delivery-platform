@@ -9,9 +9,9 @@ spec:
   sourceRepos:
     - https://github.com/WarriorIcon/kubernetes-delivery-platform.git
   destinations:
-    # Release preparation adds lab-dev-db only for the PostgreSQL example.
+    # Add data-dev only when the deployment needs PostgreSQL.
     - server: https://kubernetes.default.svc
-      namespace: lab-dev
+      namespace: app-dev
   clusterResourceBlacklist:
     - group: "*"
       kind: "*"

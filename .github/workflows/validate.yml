@@ -23,17 +23,17 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends python3-yaml
           fi
-      - name: Render and test the platform configuration offline
-        run: |
-          make preview
-
-      - name: Verify the scoped Argo CD chart
+      - name: Render applications, test platform controls and verify Argo CD
         run: |
           set -euo pipefail
           curl -fsSL https://get.helm.sh/helm-v4.3.3-linux-amd64.tar.gz -o "$RUNNER_TEMP/helm.tgz"
           echo "6cdf79e68da335e67f615c89c9ff090ff4733dbfef5ee8fd5f93ffbdd7460656  $RUNNER_TEMP/helm.tgz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/helm.tgz" -C "$RUNNER_TEMP" linux-amd64/helm
           export PATH="$RUNNER_TEMP/linux-amd64:$PATH"
+          for values in deploy/applications/*/values.yaml; do
+            app=$(basename "$(dirname "$values")")
+            make preview WORKLOAD="$app" PYTHON=/usr/bin/python3 >/dev/null
+          done
           make validate PYTHON=/usr/bin/python3
           make chart-check PYTHON=/usr/bin/python3
 

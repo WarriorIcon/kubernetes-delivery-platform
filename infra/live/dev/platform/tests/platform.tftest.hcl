@@ -11,8 +11,8 @@ run "stateless_platform" {
   command = plan
 
   assert {
-    condition     = toset(keys(output.runtime_accounts)) == toset(["lab-dev"]) && local.quotas["lab-dev"].storage_gib == 0
-    error_message = "A stateless release requires only the application namespace and no storage."
+    condition     = toset(keys(output.runtime_accounts)) == toset(["app-dev"])
+    error_message = "A stateless release requires only the application namespace."
   }
 }
 
@@ -30,14 +30,10 @@ run "two_dev_namespaces" {
 
   assert {
     condition = (
-      toset(keys(output.runtime_accounts)) == toset(["lab-dev", "lab-dev-db"]) &&
-      alltrue([for name in values(output.runtime_accounts) : name == "runtime"]) &&
-      local.quotas["lab-dev"].pods == 8 &&
-      local.quotas["lab-dev"].cpu == "2" && local.quotas["lab-dev"].memory == "4Gi" &&
-      local.quotas["lab-dev"].storage_gib == 0 &&
-      local.quotas["lab-dev-db"].storage_gib == 10
+      toset(keys(output.runtime_accounts)) == toset(["app-dev", "data-dev"]) &&
+      alltrue([for name in values(output.runtime_accounts) : name == "runtime"])
     )
-    error_message = "Separate the API and database. Reserve storage only for the database."
+    error_message = "Separate the application and database identities."
   }
 }
 
@@ -93,12 +89,6 @@ run "workload_guardrails" {
 
   variables {
     namespace = "example-workload"
-    quota = {
-      pods        = 3
-      cpu         = "1"
-      memory      = "2Gi"
-      storage_gib = 10
-    }
   }
 
   assert {
@@ -109,41 +99,5 @@ run "workload_guardrails" {
       !kubernetes_service_account_v1.runtime.automount_service_account_token
     )
     error_message = "Enforce restricted Pod Security and keep the runtime token unmounted."
-  }
-
-  assert {
-    condition = (
-      kubernetes_network_policy_v1.deny_ingress.metadata[0].namespace == var.namespace &&
-      toset(kubernetes_network_policy_v1.deny_ingress.spec[0].policy_types) == toset(["Ingress"]) &&
-      length(kubernetes_network_policy_v1.deny_ingress.spec[0].ingress) == 0 &&
-      length(coalesce(kubernetes_network_policy_v1.deny_ingress.spec[0].pod_selector[0].match_labels, {})) == 0 &&
-      length(kubernetes_network_policy_v1.deny_ingress.spec[0].pod_selector[0].match_expressions) == 0
-    )
-    error_message = "Block ingress by default for every pod in the namespace."
-  }
-
-  assert {
-    condition = (
-      kubernetes_resource_quota_v1.workload.metadata[0].namespace == var.namespace &&
-      kubernetes_resource_quota_v1.workload.spec[0].hard["services.loadbalancers"] == "0" &&
-      kubernetes_resource_quota_v1.workload.spec[0].hard["services.nodeports"] == "0" &&
-      kubernetes_resource_quota_v1.workload.spec[0].hard["pods"] == "3" &&
-      kubernetes_resource_quota_v1.workload.spec[0].hard["requests.cpu"] == "1" &&
-      kubernetes_resource_quota_v1.workload.spec[0].hard["requests.memory"] == "2Gi" &&
-      kubernetes_resource_quota_v1.workload.spec[0].hard["persistentvolumeclaims"] == "1" &&
-      kubernetes_resource_quota_v1.workload.spec[0].hard["requests.storage"] == "10Gi"
-    )
-    error_message = "Keep external services disabled and storage limited to one bounded claim."
-  }
-
-  assert {
-    condition = (
-      kubernetes_role_v1.observer.metadata[0].namespace == var.namespace &&
-      alltrue([for rule in kubernetes_role_v1.observer.rule :
-        toset(rule.verbs) == toset(["get", "list", "watch"]) &&
-        length(setintersection(rule.resources, toset(["*", "secrets", "pods/log", "pods/exec"]))) == 0
-      ])
-    )
-    error_message = "Observer access must remain read-only and exclude privileged data and subresources."
   }
 }

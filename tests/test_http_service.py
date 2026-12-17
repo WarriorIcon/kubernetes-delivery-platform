@@ -10,13 +10,14 @@ import yaml
 
 
 ROOT = Path(__file__).resolve().parents[1]
-CHART = ROOT / "deploy/http-service"
+CHART = ROOT / "deploy/charts/http-service"
 NAME = "http-service"
+EXAMPLE = ROOT / "deploy/applications" / NAME
 SELECTOR = {"app.kubernetes.io/name": NAME}
 
 
-def template(*args, namespace="lab-dev", values=None):
-    command = ["helm", "template", NAME, str(CHART), "--namespace", namespace, *args]
+def template(*args, name=NAME, namespace="app-dev", values=None):
+    command = ["helm", "template", name, str(CHART), "--namespace", namespace, *args]
     if values is not None:
         command.extend(["--values", "-"])
     return subprocess.run(command, text=True, capture_output=True,
@@ -44,25 +45,23 @@ class HTTPServiceTests(unittest.TestCase):
         cls.pod = cls.deployment["template"]["spec"]
         cls.service = cls.objects["Service"]["spec"]
 
+    @unittest.skipUnless((EXAMPLE / "release-b.yaml").is_file(), "Optional HTTP candidate excluded")
     def test_release_b_only_switches_the_reviewed_image(self):
-        values = yaml.safe_load((CHART / "values.yaml").read_text())
-        images = {"stable": values["image"], "candidate": yaml.safe_load((CHART / "release-b.yaml").read_text())["image"]}
-        for image in images.values():
-            self.assertRegex(image, r"@sha256:[0-9a-f]{64}$")
-        self.assertNotEqual(images["stable"], images["candidate"])
-        override = CHART / "release-b.yaml"
-        self.assertEqual(yaml.safe_load(override.read_text()), {"image": images["candidate"]})
-        candidate = render("--values", str(override))
-        [container] = candidate["Deployment"]["spec"]["template"]["spec"]["containers"]
-        self.assertEqual(container["image"], images["candidate"])
-        container["image"] = images["stable"]
-        self.assertEqual(candidate, self.objects)
+        values = str(EXAMPLE / "values.yaml")
+        override = str(EXAMPLE / "release-b.yaml")
+        stable = render("-f", values)
+        candidate = render("-f", values, "-f", override)
+        [a] = stable["Deployment"]["spec"]["template"]["spec"]["containers"]
+        [b] = candidate["Deployment"]["spec"]["template"]["spec"]["containers"]
+        self.assertNotEqual(a["image"], b["image"])
+        b["image"] = a["image"]
+        self.assertEqual(candidate, stable)
 
     def test_ownership_internal_routing_and_rollout(self):
         self.assertFalse(yaml.safe_load((CHART / "Chart.yaml").read_text()).get("dependencies"))
         for obj in self.objects.values():
             meta = obj["metadata"]
-            self.assertEqual((meta["name"], meta["namespace"]), (NAME, "lab-dev"))
+            self.assertEqual((meta["name"], meta["namespace"]), (NAME, "app-dev"))
             self.assertEqual(meta["labels"], {**SELECTOR, "app.kubernetes.io/managed-by": "argocd"})
             self.assertNotIn("helm.sh/hook", meta.get("annotations", {}))
         self.assertEqual(self.deployment["template"]["metadata"]["labels"], SELECTOR)
@@ -76,10 +75,16 @@ class HTTPServiceTests(unittest.TestCase):
         self.assertEqual((port["port"], port["targetPort"]), (8080, "http"))
         hpa = self.objects["HorizontalPodAutoscaler"]
         self.assertEqual(hpa["apiVersion"], "autoscaling/v2")
-        # Keep the CPU threshold, replica bounds and downscale protections in sync.
-        expected = yaml.safe_load((ROOT / "deploy/shortener/base/hpa.yaml").read_text())["spec"]
-        expected["scaleTargetRef"]["name"] = NAME
-        self.assertEqual(hpa["spec"], expected)
+        spec = hpa["spec"]
+        self.assertEqual((spec["minReplicas"], spec["maxReplicas"]), (2, 3))
+        self.assertEqual(spec["metrics"], [{
+            "type": "Resource",
+            "resource": {"name": "cpu", "target": {"type": "Utilization", "averageUtilization": 70}},
+        }])
+        self.assertEqual(spec["behavior"]["scaleDown"], {
+            "stabilizationWindowSeconds": 300,
+            "policies": [{"type": "Pods", "value": 1, "periodSeconds": 60}],
+        })
 
     def test_restricted_pod_has_no_database_or_credentials(self):
         values = yaml.safe_load((CHART / "values.yaml").read_text())
@@ -108,18 +113,28 @@ class HTTPServiceTests(unittest.TestCase):
 
     def test_custom_non_root_service_uses_the_same_client_port(self):
         image = "registry.example.org:5000/team/my_api@sha256:" + "a" * 64
-        custom = render(namespace="other", values={
+        custom = render(name="orders", namespace="other", values={
             "image": image, "containerPort": 9000, "runAsUser": 65532,
             "readinessPath": "/health/ready", "livenessPath": "/livez",
+            "env": {"READ_ONLY": "true", "REGION": "west"},
+            "resources": {"requests": {"cpu": "250m"}, "limits": {"memory": "384Mi"}},
         })
         for obj in custom.values():
             self.assertEqual(obj["metadata"]["namespace"], "other")
-        self.assertEqual(custom["Service"]["spec"], self.service)
+            self.assertEqual(obj["metadata"]["name"], "orders")
+        selector = {"app.kubernetes.io/name": "orders"}
+        self.assertEqual(custom["Service"]["spec"], {**self.service, "selector": selector})
+        self.assertEqual(custom["HorizontalPodAutoscaler"]["spec"]["scaleTargetRef"]["name"], "orders")
+        self.assertEqual(custom["Deployment"]["spec"]["selector"]["matchLabels"], selector)
+        self.assertEqual(custom["Deployment"]["spec"]["template"]["metadata"]["labels"], selector)
         pod = custom["Deployment"]["spec"]["template"]["spec"]
         self.assertEqual(pod["securityContext"]["runAsUser"], 65532)
         self.assertEqual(pod["securityContext"]["runAsGroup"], 65532)
         [api] = pod["containers"]
         self.assertEqual(api["image"], image)
+        self.assertEqual(api["env"], [{"name": "READ_ONLY", "value": "true"}, {"name": "REGION", "value": "west"}])
+        self.assertEqual(api["resources"]["requests"], {"cpu": "250m", "memory": "128Mi"})
+        self.assertEqual(api["resources"]["limits"], {"cpu": "500m", "memory": "384Mi"})
         self.assertEqual(api["ports"], [{"name": "http", "containerPort": 9000}])
         self.assertEqual(api["readinessProbe"]["httpGet"]["path"], "/health/ready")
         for probe in ("startupProbe", "livenessProbe"):
@@ -133,10 +148,24 @@ class HTTPServiceTests(unittest.TestCase):
             "runAsUser": [0, -1, "root"],
             "livenessPath": ["http://other/", "/{{ .Release.Name }}"],
             "readinessPath": ["readyz", "/\nprivileged: true"],
+            "revision": ["bad/label"],
+            "env": [{"FOO": True}, {"BAD-NAME": "text"}, {"POD_NAME": "duplicate"}],
+            "secretFiles": [{"name": "application-db", "keys": ["../file"]},
+                            {"name": "other", "keys": ["password"]},
+                            {"name": "application-db", "keys": [], "mountPath": "/etc"}],
+            "resources": [{"requests": {"cpu": "-1m"}}, {"limits": {"memory": "0Mi"}}],
             "extraContainers": [[]],
         }.items():
             for value in invalid:
                 with self.subTest(key=key, value=value):
                     result = template(values={key: value})
                     self.assertNotEqual(result.returncode, 0)
-                    self.assertIn(key, result.stderr)
+                    # Helm versions report invalid map keys at different JSON paths.
+                    self.assertIn("schema", result.stderr.lower())
+
+    def test_requests_must_fit_limits_and_metadata_requires_a_revision(self):
+        for values in ({"resources": {"limits": {"cpu": "50m"}}},
+                       {"resources": {"requests": {"memory": "512Mi"}}},
+                       {"podMetadata": True}):
+            with self.subTest(values=values):
+                self.assertNotEqual(template(values=values).returncode, 0)

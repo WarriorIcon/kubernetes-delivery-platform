@@ -1,0 +1,16 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../base
+  - postgres.yaml
+patches:
+  - target:
+      kind: NetworkPolicy
+      name: client-to-http
+    patch: |-
+      - op: replace
+        path: /spec/podSelector/matchLabels
+        value: {app.kubernetes.io/name: url-shortener}
+      - op: replace
+        path: /spec/ingress/0/from/0/podSelector/matchLabels
+        value: {app.kubernetes.io/name: probe}

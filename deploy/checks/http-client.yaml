@@ -2,7 +2,7 @@ apiVersion: v1
 kind: Pod
 metadata:
   generateName: http-check-
-  namespace: lab-dev
+  namespace: app-dev
   labels:
     app.kubernetes.io/name: http-client
 spec:

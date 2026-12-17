@@ -30,7 +30,7 @@ class OperatorTests(unittest.TestCase):
         runtime = patch.object(dev, "PRIVATE", self.private)
         runtime.start()
         self.addCleanup(runtime.stop)
-        release = patch("scripts.release.load", return_value={"workload": "url-shortener"})
+        release = patch("scripts.release.load", return_value={"postgres": True})
         self.release = release.start()
         self.addCleanup(release.stop)
         self.live = self.run_dir / "live/dev"
@@ -433,12 +433,37 @@ class OperatorTests(unittest.TestCase):
             (path / name).touch()
             show.return_value = json.dumps({
                 "variables": {"project_id": {"value": PROJECT}},
-                "resource_changes": [{"type": "kubernetes_namespace_v1", "change": {"actions": actions}}],
+                "resource_changes": [{
+                    "type": "kubernetes_namespace_v1",
+                    "address": 'module.baseline["app-dev"].kubernetes_namespace_v1.workload',
+                    "change": {"actions": actions, "before": {"id": "app-dev", "metadata": [{"name": "app-dev"}]}},
+                }],
             })
             with self.subTest(name=name), self.assertRaisesRegex(SystemExit, "workloads remain"):
                 dev.check_layer(self.run_dir, "platform", PROJECT, BUCKET, name)
             retired.assert_called_once_with(client.return_value)
             retired.reset_mock()
+            for name_before in ("lab-dev", "other-client", "data-dev", None):
+                saved = json.loads(show.return_value)
+                change = saved["resource_changes"][0]["change"]
+                change["before"] = {"id": name_before, "metadata": [{"name": name_before}]} if name_before else None
+                show.return_value = json.dumps(saved)
+                with self.subTest(namespace=name_before), self.assertRaisesRegex(SystemExit, "namespace"):
+                    dev.check_layer(self.run_dir, "platform", PROJECT, BUCKET, name)
+                retired.assert_not_called()
+
+    def test_database_namespace_requires_matching_address_id_and_release(self):
+        before = {"id": "data-dev", "metadata": [{"name": "data-dev"}]}
+        item = {"address": 'module.baseline["data-dev"].kubernetes_namespace_v1.workload',
+                "type": "kubernetes_namespace_v1", "change": {"actions": ["delete"], "before": before}}
+        dev.check_namespace_deletions([item], True)
+        with self.assertRaises(SystemExit):
+            dev.check_namespace_deletions([item], False)
+        with self.assertRaises(SystemExit):
+            dev.check_namespace_deletions([dict(item, address="other")], True)
+        before["id"] = "different"
+        with self.assertRaises(SystemExit):
+            dev.check_namespace_deletions([item], True)
 
     @patch("scripts.dev.check_backend")
     @patch("scripts.dev.verify_target", return_value=SERVER)
@@ -451,7 +476,7 @@ class OperatorTests(unittest.TestCase):
         generated = platform / "upstream.auto.tfvars.json"
         old = json.loads(generated.read_text())
         run.reset_mock()
-        self.release.return_value = {"workload": "http-service"}
+        self.release.return_value = {"postgres": False}
         with self.assertRaisesRegex(SystemExit, "private inputs"):
             dev.check_layer(self.run_dir, "platform", PROJECT, BUCKET)
         target.return_value = "https://rebuilt.example.gke.goog"
@@ -601,3 +626,31 @@ class OperatorTests(unittest.TestCase):
                      "resource_changes": changes}
             with self.assertRaises(SystemExit):
                 dev.check_run_plan(self.live / "cloud-run", saved, PROJECT, "stage.tfplan", ["orders-a"], None)
+
+
+class CloudRunProbeTests(unittest.TestCase):
+    def test_documented_probe_requires_one_expected_version_per_successful_response(self):
+        doc = (REPO / "docs/cloud-run.md").read_text()
+        probe = next(block for block in doc.split("```") if block.startswith("bash\nprobe_versions()"))
+        script = probe.removeprefix("bash\n") + """
+response=$2
+curl() {
+    case "$response" in
+        curl-error) return 22 ;;
+        split) echo "Version: $((i % 2 + 1)).0.0"; echo 200 ;;
+        *) printf '%s' "$response" ;;
+    esac
+}
+probe_versions "$1"
+"""
+        stable, candidate = "Version: 1.0.0\n200", "Version: 2.0.0\n200"
+        for phase, reply, ok in [
+            ("canary", "split", True), ("half", "split", True), ("rollback", "split", False),
+            ("rollback", stable, True), ("promote", candidate, True), ("promote", stable, False),
+            ("stable", candidate, False), ("canary", stable, False), ("stage", "Version: 1.0.0\n302", False),
+            ("rollback", "{}\n200", False), ("rollback", "Version: 3.0.0\n200", False),
+            ("rollback", "Version: 1.0.0\n" + stable, False), ("rollback", "curl-error", False),
+        ]:
+            with self.subTest(phase=phase, reply=reply):
+                result = subprocess.run(["bash", "-c", script, "probe", phase, reply], capture_output=True)
+                self.assertEqual(result.returncode == 0, ok)

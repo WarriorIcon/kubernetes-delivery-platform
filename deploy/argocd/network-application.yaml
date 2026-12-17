@@ -1,4 +1,4 @@
-# Release preparation pins the repository, commit and one exact policy filename.
+# Argo CD renders the selected Kustomize overlay at the reviewed Git commit.
 apiVersion: argoproj.io/v1alpha1
 kind: Application
 metadata:
@@ -11,12 +11,10 @@ spec:
   source:
     repoURL: https://github.com/WarriorIcon/kubernetes-delivery-platform.git
     targetRevision: REPLACE_WITH_REVIEWED_COMMIT
-    path: deploy/platform/network-policies
-    directory:
-      include: REPLACE_WITH_WORKLOAD.yaml
+    path: deploy/platform/overlays/REPLACE_WITH_WORKLOAD
   destination:
     server: https://kubernetes.default.svc
-    namespace: lab-dev
+    namespace: app-dev
   syncPolicy:
     automated:
       selfHeal: true
