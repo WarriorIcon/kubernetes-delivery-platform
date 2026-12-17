@@ -208,7 +208,7 @@ if __name__ == "__main__":
         raise SystemExit("The HTTP starter does not use a database.")
     image = lock["image"]
     if action == "bootstrap":
-        bootstrap(kube, Path.home() / ".local/share/kdp/dev/database", image)
+        bootstrap(kube, release.private_dir(root.parent) / "database" / kube.project, image)
     else:
         verify_migration(kube, image)
     print("Migration complete for the current volume and approved image.")

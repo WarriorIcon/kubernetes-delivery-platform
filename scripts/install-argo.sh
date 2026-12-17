@@ -27,8 +27,9 @@ helm template "${args[@]}" --kube-version 1.36.0 | "${PYTHON:-python3}" tests/he
 echo "Verified Argo CD chart $version and its namespace restrictions."
 [[ $mode == --install ]] || exit 0
 
-# Create only the CRDs and bindings outside Helm. Do not adopt an existing installation.
+# Install on a clean baseline. The workload is a separate operator decision.
 source scripts/cluster.sh
+check_baseline
 if [[ $workload == url-shortener ]]; then kdev get storageclass standard-rwo; fi
 kdev create namespace argocd
 kdev create -f "$argo/application-crd.yaml" \
@@ -36,7 +37,12 @@ kdev create -f "$argo/application-crd.yaml" \
 kdev wait --for=condition=Established --timeout=90s \
   crd/{applications,applicationsets,appprojects}.argoproj.io
 kdev create -f deploy/argocd/access.yaml
-kdev create -f deploy/argocd/cluster.yaml
+kdev create -f deploy/argocd/network-access.yaml
+if [[ $workload == url-shortener ]]; then kdev create -f deploy/argocd/network-db-access.yaml; fi
+kdev create -f "$argo/cluster.yaml"
 helm install "${args[@]}" --wait --timeout 12m \
   --kubeconfig "$KUBECONFIG" --kube-context "$ctx" --kube-apiserver "$server"
-kdev create -f "$argo/project.yaml"
+kdev create -f "$argo/project.yaml" -f "$argo/network-project.yaml"
+check_baseline
+kdev create -f "$argo/network-application.yaml"
+wait_network

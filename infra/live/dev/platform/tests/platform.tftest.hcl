@@ -7,8 +7,21 @@ variables {
   kubeconfig_path = "/example/private/kubeconfig"
 }
 
+run "stateless_platform" {
+  command = plan
+
+  assert {
+    condition     = toset(keys(output.runtime_accounts)) == toset(["lab-dev"]) && local.quotas["lab-dev"].storage_gib == 0
+    error_message = "A stateless release requires only the application namespace and no storage."
+  }
+}
+
 run "two_dev_namespaces" {
   command = plan
+
+  variables {
+    enable_database_namespace = true
+  }
 
   assert {
     condition     = output.context == "gke_example-dev-000001_us-central1_kdp-dev"
@@ -25,25 +38,6 @@ run "two_dev_namespaces" {
       local.quotas["lab-dev-db"].storage_gib == 10
     )
     error_message = "Separate the API and database. Reserve storage only for the database."
-  }
-
-  assert {
-    condition = toset([
-      for policy in kubernetes_network_policy_v1.allow : join("/", [
-        one(one(policy.spec[0].ingress).from).namespace_selector[0].match_labels["kubernetes.io/metadata.name"],
-        one(one(policy.spec[0].ingress).from).pod_selector[0].match_labels["app.kubernetes.io/name"],
-        policy.metadata[0].namespace,
-        policy.spec[0].pod_selector[0].match_labels["app.kubernetes.io/name"],
-        one(one(policy.spec[0].ingress).ports).protocol,
-        one(one(policy.spec[0].ingress).ports).port,
-      ])
-      ]) == toset([
-      "lab-dev/probe/lab-dev/url-shortener/TCP/8080",
-      "lab-dev/http-client/lab-dev/http-service/TCP/http",
-      "lab-dev/url-shortener/lab-dev-db/postgres/TCP/5432",
-      "lab-dev-db/migrate/lab-dev-db/postgres/TCP/5432",
-    ])
-    error_message = "Only approved clients may reach either API. Only the shortener and migration job may reach PostgreSQL."
   }
 }
 

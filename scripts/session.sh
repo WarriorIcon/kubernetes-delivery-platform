@@ -9,7 +9,8 @@ boot="$run/bootstrap/dev"
 foundation="$run/live/dev/foundation"
 cluster="$run/live/dev/cluster"
 platform="$run/live/dev/platform"
-dev="$HOME/.local/share/kdp/dev"
+# Python and Bash select the same per-checkout profile outside Git.
+dev=$(python3 -c 'from scripts.identity import private_dir; print(private_dir())') || return 1
 argo="$dev/argo-install"
 if [[ $(realpath -m "$dev") != "$dev" || -L $dev/gcloud || -L $dev/kubeconfig ||
       -L $dev/gcloud/application_default_credentials.json || -L $dev/argo-install ]]; then

@@ -1,0 +1,20 @@
+# Only platform operators should change this project or its Application.
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: platform-network
+  namespace: argocd
+spec:
+  description: Ingress rules for the selected workload
+  sourceRepos:
+    - https://github.com/WarriorIcon/kubernetes-delivery-platform.git
+  destinations:
+    # Release preparation adds lab-dev-db only for the PostgreSQL example.
+    - server: https://kubernetes.default.svc
+      namespace: lab-dev
+  clusterResourceBlacklist:
+    - group: "*"
+      kind: "*"
+  namespaceResourceWhitelist:
+    - group: networking.k8s.io
+      kind: NetworkPolicy

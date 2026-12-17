@@ -2,7 +2,7 @@
 
 Create one namespace with restricted Pod Security, resource quotas, service
 accounts and an ingress policy. The [dev platform root](../../live/dev/platform/main.tf)
-uses separate instances for the application and database.
+adds a second instance only when the workload needs a database.
 
 ## Usage
 
@@ -39,5 +39,6 @@ It defines a read-only `workload-observer` Role and leaves bindings to the calle
 
 Configure the Kubernetes provider for a cluster that enforces NetworkPolicy.
 The baseline denies ingress by default and leaves egress unrestricted.
-The caller defines [allowed ingress paths](../../live/dev/platform/network_policy.tf).
+The [platform network project](../../../deploy/argocd/network-project.yaml) reconciles
+[only the selected workload’s ingress rules](../../../deploy/platform/network-policies/).
 Quotas block NodePort and LoadBalancer Services.

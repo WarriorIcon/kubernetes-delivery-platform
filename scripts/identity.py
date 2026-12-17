@@ -1,10 +1,24 @@
 """Verify the active gcloud user and Terraform's Application Default Credentials."""
 
+from hashlib import sha256
 import http.client
 import json
 import os
+from pathlib import Path
 import re
 import subprocess
+
+
+def private_dir(checkout=None):
+    """Isolate credentials by checkout, including worktrees and fresh clones at a reused path."""
+    root = Path(__file__).resolve().parents[1] if checkout is None else Path(checkout).resolve()
+    git = root / ".git"
+    key = f"{root}:{git.stat().st_ino}" if git.exists() else str(root)
+    fingerprint = sha256(os.fsencode(key)).hexdigest()[:24]
+    path = Path.home() / ".local/share/kdp/checkouts" / fingerprint
+    if path.resolve() != path or root == path or root in path.parents:
+        raise SystemExit("Use a private, unlinked profile outside the checkout.")
+    return path
 
 
 def _gcloud(*args):

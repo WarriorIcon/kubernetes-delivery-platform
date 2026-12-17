@@ -1,4 +1,4 @@
-# Deny ingress to every pod until the caller defines explicit allow rules.
+# Deny ingress to every pod by default. Argo CD manages workload exceptions separately.
 resource "kubernetes_network_policy_v1" "deny_ingress" {
   metadata {
     name      = "default-deny-ingress"

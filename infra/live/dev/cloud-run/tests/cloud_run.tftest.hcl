@@ -23,8 +23,8 @@ run "initial_deployment" {
       !google_project_service.run.disable_on_destroy &&
       output.service_name == "kdp-dev-hello" &&
       output.region == "us-central1" &&
-      module.service.image == local.stable_image &&
-      local.stable_image != local.candidate_image &&
+      module.service.image == var.stable_image &&
+      var.stable_image != var.candidate_image &&
       length(output.traffic) == 1 && output.traffic["LATEST"] == 100
     )
     error_message = "Create the authenticated dev service on the stable image with one initial route."
@@ -41,7 +41,7 @@ run "stage_without_traffic" {
 
   assert {
     condition = (
-      module.service.image == local.candidate_image &&
+      module.service.image == var.candidate_image &&
       length(output.traffic) == 1 &&
       output.traffic[var.stable_revision] == 100
     )
@@ -60,7 +60,7 @@ run "canary" {
 
   assert {
     condition = (
-      module.service.image == local.candidate_image &&
+      module.service.image == var.candidate_image &&
       output.traffic[var.stable_revision] == 90 &&
       output.traffic[var.candidate_revision] == 10
     )
@@ -79,7 +79,7 @@ run "equal_split" {
 
   assert {
     condition = (
-      module.service.image == local.candidate_image &&
+      module.service.image == var.candidate_image &&
       output.traffic[var.stable_revision] == 50 &&
       output.traffic[var.candidate_revision] == 50
     )
@@ -98,7 +98,7 @@ run "promote_candidate" {
 
   assert {
     condition = (
-      module.service.image == local.candidate_image &&
+      module.service.image == var.candidate_image &&
       length(output.traffic) == 1 &&
       output.traffic[var.candidate_revision] == 100
     )
@@ -117,12 +117,76 @@ run "rollback_traffic_only" {
 
   assert {
     condition = (
-      module.service.image == local.candidate_image &&
+      module.service.image == var.candidate_image &&
       length(output.traffic) == 1 &&
       output.traffic[var.stable_revision] == 100
     )
     error_message = "Rollback should route to A while retaining the template for B."
   }
+}
+
+run "custom_service" {
+  command = plan
+  variables {
+    service_name    = "orders"
+    account_id      = "orders-runtime"
+    region          = "us-east1"
+    stable_image    = "example.invalid/orders@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    candidate_image = "example.invalid/orders@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  }
+  assert {
+    condition     = output.service_name == "orders" && output.region == "us-east1" && module.service.image == var.stable_image
+    error_message = "The initial release must use the configured service, region and stable digest."
+  }
+}
+
+run "custom_canary" {
+  command = plan
+  variables {
+    service_name       = "orders"
+    account_id         = "orders-runtime"
+    region             = "us-east1"
+    stable_image       = "example.invalid/orders@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    candidate_image    = "example.invalid/orders@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    phase              = "canary"
+    stable_revision    = "orders-00001-abc"
+    candidate_revision = "orders-00002-def"
+  }
+  assert {
+    condition = (
+      module.service.image == var.candidate_image &&
+      output.traffic[var.stable_revision] == 90 &&
+      output.traffic[var.candidate_revision] == 10
+    )
+    error_message = "Split traffic between the selected service's own revisions."
+  }
+}
+
+run "reject_foreign_revision" {
+  command = plan
+  variables {
+    service_name    = "orders"
+    phase           = "stage"
+    stable_revision = "kdp-dev-hello-00001-abc"
+  }
+  expect_failures = [var.stable_revision]
+}
+
+run "reject_same_content" {
+  command = plan
+  variables {
+    stable_image    = "example.invalid/orders@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    candidate_image = "mirror.invalid/orders@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  }
+  expect_failures = [var.candidate_image]
+}
+
+run "reject_unpinned_candidate_before_deployment" {
+  command = plan
+  variables {
+    candidate_image = "example.invalid/orders:latest"
+  }
+  expect_failures = [var.candidate_image]
 }
 
 run "reject_missing_original" {

@@ -9,6 +9,13 @@ variable "project_id" {
   }
 }
 
+variable "enable_database_namespace" {
+  description = "Create a separate restricted namespace and storage quota for an in-cluster database."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
 variable "location" {
   description = "Region or zone from the verified GKE cluster output."
   type        = string

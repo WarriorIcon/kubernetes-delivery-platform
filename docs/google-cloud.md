@@ -14,9 +14,15 @@ Run one block at a time from the repository root in Bash on a reviewed commit. U
 - You need permission to create a standalone project, link billing, create and read budgets, and manage APIs, IAM and storage. Check project quota, billing currency and inherited grants. An organization may require a different parent.
 - GKE needs network and cluster permissions, `iam.serviceAccounts.actAs` on the node identity and `container.clusters.connect` for [DNS access](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/latest/network-isolation). Direct IP access is disabled.
 - Default [Autopilot](../infra/live/dev/cluster/) runs in `us-central1`. Check regional quota, [GKE charges](https://cloud.google.com/kubernetes-engine/pricing), address, NAT and logging costs. The PostgreSQL path adds a 10 GiB disk. Optional Standard uses two `e2-standard-2` workers and needs room for a third during upgrades.
-- The network uses `10.42.0.0/16`. Check for overlap. Private nodes can reach the internet via NAT. Workload policies restrict ingress only.
+- The GKE VPC uses `10.42.0.0/16`. Check for overlap. [GKE manages cluster firewall rules](https://docs.cloud.google.com/kubernetes-engine/docs/concepts/firewall-rules). The starter relies on the implied egress allow. Cloud NAT gives private nodes outbound internet access. Pod policies restrict ingress only. Review organizational firewall rules and egress requirements separately. The Cloud Run example has no VPC attachment.
 
 </details>
+
+## Local profile
+
+Use one Linux checkout per environment. `source scripts/session.sh` selects a private directory outside Git for gcloud, ADC, kubeconfig and release files. Run `echo "$dev"` to see the path. A new clone or move can change the path. Separate directories prevent accidental reuse on one workstation. Use separate OS identities or machines for clients that require isolation.
+
+If you already have a project and this profile has no credentials, run `source scripts/session.sh && env -u GOOGLE_APPLICATION_CREDENTIALS gcloud auth login --no-launch-browser --update-adc` with the intended account. Older checkouts used `~/.local/share/kdp/dev`. Keep that directory private and intact until verified recovery. Never copy credentials from an unrelated project.
 
 ## Resume and update
 
@@ -42,7 +48,7 @@ Require successful commands and verify the original project, bucket and six stat
 <details>
 <summary>Existing project in a fresh checkout</summary>
 
-Restore the ignored `infra/bootstrap/dev/terraform.tfvars` and dedicated CLI profile. Obtain the original bucket name independently. Verify bucket ownership and that the exact state object exists before initializing.
+Use the original reviewed deployment commit. Restore the ignored `infra/bootstrap/dev/terraform.tfvars` and [sign in to this checkout’s profile](#local-profile). Obtain the original bucket name independently. Verify bucket ownership and that the exact state object exists before initializing.
 
 ```bash
 source scripts/session.sh &&
@@ -66,7 +72,10 @@ python3 -m scripts.dev preflight &&
   terraform -chdir="$boot" init -input=false -lockfile=readonly -backend-config="bucket=${bucket:?}"
 ```
 
-Repeat the resume check above and verify a clean bootstrap plan before provisioning. Restore any custom `infra/live/dev/cluster/terraform.tfvars`. Verify the GCS state objects for existing layers before reconnecting them. For a provisioned GKE cluster, reconnect foundation and cluster with `python3 -m scripts.dev init foundation` and `python3 -m scripts.dev init cluster`. With a live cluster, use [the baseline steps](#4-apply-the-kubernetes-baseline) to reconnect. For Cloud Run use `python3 -m scripts.dev init cloud-run`. Compare each state inventory with the live resources before making changes.
+Repeat the resume check and verify a clean bootstrap plan. Compare each state inventory with live resources before proceeding. Verify each existing layer’s GCS state object before reconnecting.
+
+- **GKE** — Restore any cluster overrides in `infra/live/dev/cluster/terraform.tfvars`. From the original commit, restore the verified `release.json` and `argo-install/` under `$dev`, or rerun the [original release preparation](#choose-a-target) with the same workload, repository and digest. Compare the lock and both live Application sources. Preserve the original database identity for an active database. Run `python3 -m scripts.dev init foundation` and `python3 -m scripts.dev init cluster`, then [reconnect platform](#4-apply-the-kubernetes-baseline). Check the provider target carefully. Never reinstall Argo CD or rebootstrap a running database.
+- **Cloud Run** — Restore original overrides in `infra/live/dev/cloud-run/terraform.tfvars`. Run `python3 -m scripts.dev init cloud-run`, confirm the project, service, region, revision names and traffic, and resume from the last applied phase. Never replay an old saved plan.
 
 </details>
 
@@ -219,7 +228,9 @@ python3 -m scripts.dev preflight cluster &&
   terraform -chdir="$platform" plan -input=false -out=platform.tfplan
 ```
 
-Check 16 managed objects in `lab-dev` and `lab-dev-db`, including adoption of the default service accounts. Review restricted pod security, quotas and four ingress paths. Only the Go API and migration Job can connect to PostgreSQL. The HTTP starter accepts requests from designated same-namespace clients.
+Check `enable_database_namespace` against your prepared release. The HTTP starter creates **6 managed objects** in `lab-dev`. Go adds `lab-dev-db` for **12 in total**. Each namespace gets restricted Pod Security, a quota, runtime and default ServiceAccount configuration, an observer Role and [default-deny ingress](../infra/modules/kube-baseline/network_policy.tf). Check the expected namespaces and default account adoption. Argo CD installs [workload exceptions](delivery.md#network-policies) next.
+
+If an older plan shows Terraform deleting existing allow rules, stop. This setup targets a fresh platform. Keep the previous version through teardown or plan an explicit ownership transfer before changing a running deployment.
 
 ```bash
 python3 -m scripts.dev preflight platform --plan platform.tfplan &&
@@ -242,7 +253,7 @@ python3 -m scripts.dev preflight platform &&
   terraform -chdir="$platform" plan -destroy -input=false -out=retire.tfplan
 ```
 
-Expect only the two namespaces and their baseline. Recheck the target and workload inventory before applying.
+Expect only the selected namespaces and their baseline. Recheck the target and workload inventory before applying.
 
 ```bash
 python3 -m scripts.dev preflight platform --plan retire.tfplan &&
@@ -272,7 +283,7 @@ Verify empty state. Check GKE, VMs, disks, addresses, forwarding rules, NAT and 
 
 Do not replace a live cluster to change modes. Retire workloads, verify empty remote platform state, retire the old cluster and verify empty cluster state. Take exclusive access. Only then change mode or location and provision the replacement. Preserve the project, bucket, old location and original kubeconfig path.
 
-Fetch new credentials as in step 4, stopping before `init platform`. If only the endpoint changed, use `python3 -m scripts.dev refresh-platform`. To switch locations or migrate an old `zone` field, explicitly confirm the previous location, for example `python3 -m scripts.dev refresh-platform --previous-location us-central1-a`. This verifies the new GKE target, unchanged project and kubeconfig path, and existing empty remote platform state before updating local inputs. It refuses missing, unreadable or nonempty state.
+Fetch new credentials as in step 4, stopping before `init platform`. If the endpoint or database namespace selection changed after retirement, use `python3 -m scripts.dev refresh-platform`. To switch locations or migrate an old `zone` field, explicitly confirm the previous location, for example `python3 -m scripts.dev refresh-platform --previous-location us-central1-a`. This verifies the new GKE target, unchanged project and kubeconfig path, and existing empty remote platform state before updating local inputs. It refuses missing, unreadable or nonempty state.
 
 Run `python3 -m scripts.dev init platform` and review a fresh platform plan. Do not reuse saved plans from the old cluster.
 

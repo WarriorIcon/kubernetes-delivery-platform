@@ -1,0 +1,26 @@
+# Release preparation pins the repository, commit and one exact policy filename.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: network-policy
+  namespace: argocd
+  labels:
+    app.kubernetes.io/managed-by: kdp-bootstrap
+spec:
+  project: platform-network
+  source:
+    repoURL: https://github.com/WarriorIcon/kubernetes-delivery-platform.git
+    targetRevision: REPLACE_WITH_REVIEWED_COMMIT
+    path: deploy/platform/network-policies
+    directory:
+      include: REPLACE_WITH_WORKLOAD.yaml
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: lab-dev
+  syncPolicy:
+    automated:
+      selfHeal: true
+      prune: false
+    syncOptions:
+      - FailOnSharedResource=true
+      - CreateNamespace=false

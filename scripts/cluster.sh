@@ -18,6 +18,33 @@ kdev() {
   kubectl --kubeconfig="${KUBECONFIG:?}" --context="${ctx:?}" --server="${server:?}" "$@"
 }
 
+# On first install, never adopt another controller's rules.
+check_baseline() {
+  local ns existing
+  local namespaces=(lab-dev)
+  if [[ $workload == url-shortener ]]; then namespaces+=(lab-dev-db); fi
+  for ns in "${namespaces[@]}"; do
+    # Exactly one policy, selecting every pod with no ingress exceptions.
+    existing=$(kdev -n "$ns" get networkpolicies \
+      -o jsonpath='{range .items[*]}{.metadata.name}{"|"}{.spec.podSelector}{"|"}{.spec.policyTypes[*]}{"|"}{.spec.ingress[*]}{end}') || return 1
+    if [[ $existing != 'default-deny-ingress|{}|Ingress|' ]]; then
+      echo "Expected only default-deny-ingress in $ns. Review the live policies." >&2
+      return 1
+    fi
+  done
+}
+
+# The policy Application stays on one commit and one file during both rollouts.
+wait_network() {
+  local sha
+  sha=$(git rev-parse HEAD) || return 1
+  kdev -n argocd wait applications.argoproj.io/network-policy --timeout=10m \
+    --for="jsonpath={.status.sync.comparedTo.source.directory.include}=$workload.yaml" \
+    --for="jsonpath={.status.sync.revision}=$sha" \
+    --for='jsonpath={.status.sync.status}=Synced' --for='jsonpath={.status.health.status}=Healthy' || return 1
+  kdev get -f "deploy/platform/network-policies/$workload.yaml" -o name
+}
+
 # A and B share a commit. Check the actual release selector, HPA and ready replicas.
 wait_release() {
   local selector expected sha row available

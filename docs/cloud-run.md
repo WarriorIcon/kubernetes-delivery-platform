@@ -1,20 +1,36 @@
 # Roll out and roll back on Cloud Run
 
-[Bootstrap a project and migrate its state](google-cloud.md) first. This independent [Terraform root](../infra/live/dev/cloud-run/main.tf) runs two versions of Google's hello-app in `us-central1`. No GKE cluster is required. Keep the same Bash terminal open, review each plan privately and stop on errors. Saved plans apply immediately.
+[Bootstrap a project and migrate its state](google-cloud.md) first. This independent [Terraform root](../infra/live/dev/cloud-run/main.tf) defaults to two versions of Google's hello-app in `us-central1`. It runs without GKE, Argo CD or a VPC attachment. Keep the same Bash terminal open, review each plan privately and stop on errors. Saved plans apply immediately.
 
 You need permission to enable APIs, manage and invoke the service, and create and act as its runtime identity. Install the [Cloud Run proxy](https://docs.cloud.google.com/sdk/gcloud/reference/run/services/proxy). Check [pricing](https://cloud.google.com/run/pricing) and set a stop time. Scaling to zero and the two-instance maximum offer no spending cap.
 
+<details>
+<summary>Use your own HTTP service</summary>
+
+Before the first plan, optionally create `infra/live/dev/cloud-run/terraform.tfvars` in the checkout. Keep it ignored. Replace both placeholders with accessible, distinct image digests. See [defaults and validation](../infra/live/dev/cloud-run/variables.tf).
+
+```hcl
+service_name    = "orders"
+account_id      = "orders-runtime"
+region          = "us-east1"
+stable_image    = "us-east1-docker.pkg.dev/PROJECT/REPOSITORY/orders@sha256:REPLACE_WITH_A"
+candidate_image = "us-east1-docker.pkg.dev/PROJECT/REPOSITORY/orders@sha256:REPLACE_WITH_B"
+```
+
+Use a [Cloud Run compatible container](https://docs.cloud.google.com/run/docs/container-contract) listening on `0.0.0.0:8080`. The runtime has one CPU, 256 MiB and a new service account with no project roles. The URL is internet-reachable and requires IAM authorization. Review access to your registry and adapt the version probe to your response format. Keep these inputs fixed through teardown. Pass rollout decisions separately as shown below.
+
+</details>
+
 ## Create A and verify access
 
-From the repository root, initialize `dev/cloud-run` and define two shortcuts for this terminal. `crtf` selects the Terraform directory. `inspect` shows actual readiness and traffic.
+From the repository root, initialize `dev/cloud-run` and define two shortcuts for this terminal. `crtf` selects the Terraform directory. `inspect` shows actual readiness and traffic. Before each apply, `--plan` checks the saved target, phase, image inputs and recorded revisions. Stop if the check fails.
 
 ```bash
 source scripts/session.sh &&
   python3 -m scripts.dev init cloud-run &&
-  project=$(terraform -chdir="$boot" output -raw project_id) &&
-  scope=(--project="${project:?}" --region=us-central1)
+  project=$(terraform -chdir="$boot" output -raw project_id)
 crtf() { terraform -chdir="${run:?}/live/dev/cloud-run" "$@"; }
-inspect() { gcloud run services describe kdp-dev-hello "${scope[@]}" --format='yaml(status.conditions,status.latestReadyRevisionName,status.traffic)'; }
+inspect() { gcloud run services describe "${service:?}" "${scope[@]}" --format='yaml(status.conditions,status.latestReadyRevisionName,status.traffic)'; }
 crtf state list
 ```
 
@@ -24,12 +40,14 @@ Only start at `stable` with empty state. For an existing service, compare live r
 python3 -m scripts.dev preflight cloud-run && crtf plan -input=false -var=phase=stable -out=stable.tfplan
 ```
 
-Expect three creates. Check the API registration, `kdp-dev-run` identity and `kdp-dev-hello` service. The internet-reachable endpoint requires Invoker IAM. Check inherited permissions too.
+Expect three creates. Check the API registration, account and service against your inputs (defaults `kdp-dev-run` and `kdp-dev-hello`). Verify Invoker IAM and inherited permissions.
 
 ```bash
-python3 -m scripts.dev preflight cloud-run && crtf apply stable.tfplan &&
+python3 -m scripts.dev preflight cloud-run --plan stable.tfplan && crtf apply stable.tfplan &&
+  service=$(crtf output -raw service_name) && region=$(crtf output -raw region) &&
+  scope=(--project="${project:?}" --region="${region:?}") &&
   stable=$(crtf output -raw latest_ready_revision) && uri=$(crtf output -raw uri) &&
-  inspect && gcloud run services get-iam-policy kdp-dev-hello "${scope[@]}" &&
+  inspect && gcloud run services get-iam-policy "${service:?}" "${scope[@]}" &&
   curl -sS -o /dev/null -w '%{http_code}\n' "${uri:?}"
 ```
 
@@ -40,12 +58,14 @@ In a **second terminal** at the repository root, start a local authenticated pro
 ```bash
 source scripts/session.sh && python3 -m scripts.dev preflight cloud-run &&
   project=$(terraform -chdir="$boot" output -raw project_id) &&
-  gcloud run services proxy kdp-dev-hello --project="${project:?}" --region=us-central1 --port=8085
+  service=$(terraform -chdir="$run/live/dev/cloud-run" output -raw service_name) &&
+  region=$(terraform -chdir="$run/live/dev/cloud-run" output -raw region) &&
+  gcloud run services proxy "${service:?}" --project="${project:?}" --region="${region:?}" --port=8085
 ```
 
 ## Create B with zero traffic
 
-Back in terminal one, expect `Version: 1.0.0`. Plan a template update to the 2.0 digest with traffic pinned to A by name.
+Back in terminal one, check A's response (`Version: 1.0.0` for the sample). Plan a template update to B's digest with traffic pinned to A by name.
 
 ```bash
 curl -fsS http://127.0.0.1:8085/ && python3 -m scripts.dev preflight cloud-run &&
@@ -55,14 +75,15 @@ curl -fsS http://127.0.0.1:8085/ && python3 -m scripts.dev preflight cloud-run &
 Approve only an in-place update. Record B's distinct name and check its digest and Ready condition. If B fails, leave traffic on A.
 
 ```bash
-python3 -m scripts.dev preflight cloud-run && crtf apply stage.tfplan &&
+python3 -m scripts.dev preflight cloud-run --plan stage.tfplan --revisions "${stable:?}" &&
+  crtf apply stage.tfplan &&
   candidate=$(crtf output -raw latest_created_revision) && [[ "${candidate:?}" != "${stable:?}" ]] &&
   inspect && gcloud run revisions describe "$candidate" "${scope[@]}" --format='yaml(metadata.name,status.conditions,status.imageDigest)'
 ```
 
 ## Shift traffic and recover
 
-Verify A still receives 100%. Set `phase` and repeat the next three blocks **one phase at a time**. Route 10% to B with `canary`, 50% with `half`, 100% with `promote` and 0% with `rollback`. You can go straight from canary to rollback.
+Compare the actual planned percentages and revision names with your intended split. Preflight also checks the saved traffic blocks before apply. Verify A still receives 100%. Set `phase` and repeat the next three blocks **one phase at a time**. Route 10% to B with `canary`, 50% with `half`, 100% with `promote` and 0% with `rollback`. You can go straight from canary to rollback.
 
 ```bash
 phase=canary
@@ -74,10 +95,11 @@ python3 -m scripts.dev preflight cloud-run &&
 Only traffic should change. Stop on image changes, replacement or a new revision. After approval, apply and compare observed traffic with the plan.
 
 ```bash
-python3 -m scripts.dev preflight cloud-run && crtf apply "${phase:?}.tfplan" && inspect
+python3 -m scripts.dev preflight cloud-run --plan "${phase:?}.tfplan" --revisions "${stable:?}" "${candidate:?}" &&
+  crtf apply "$phase.tfplan" && inspect
 ```
 
-Let routing settle, then sample 50 responses. Expect 50 version lines and no HTTP errors. Small samples can vary from the configured split. After rollback, all responses should be 1.0.0 from the original A.
+Let routing settle, then sample 50 responses. Expect 50 version lines and no HTTP errors. Small samples can vary from the configured split. After rollback, all responses should come from the original A.
 
 ```bash
 ( set -eo pipefail
@@ -88,7 +110,7 @@ Let routing settle, then sample 50 responses. Expect 50 version lines and no HTT
 
 ## Retire Cloud Run
 
-Stop the proxy with Ctrl+C. After rollback, check the project and review a deletion plan. If stopping earlier, use the same phase and revision inputs as your last successful apply. Resolve partial state first.
+Stop the proxy with Ctrl+C. These commands assume the last successful apply was `rollback`. To stop earlier, use that phase in both commands. For `stable`, omit both the revisions array and `--revisions`. For `stage`, pass only A with `-var="stable_revision=${stable:?}"` and `--revisions "${stable:?}"`. Resolve partial state first.
 
 ```bash
 python3 -m scripts.dev preflight cloud-run &&
@@ -98,7 +120,8 @@ python3 -m scripts.dev preflight cloud-run &&
 Expect only the service, runtime identity and API registration to leave state. Apply after approval. Confirm empty state and an absent service.
 
 ```bash
-python3 -m scripts.dev preflight cloud-run && crtf apply retire.tfplan &&
+python3 -m scripts.dev preflight cloud-run --plan retire.tfplan --retire-phase rollback --revisions "${stable:?}" "${candidate:?}" &&
+  crtf apply retire.tfplan &&
   crtf state list && gcloud run services list "${scope[@]}"
 ```
 

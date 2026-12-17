@@ -38,7 +38,7 @@ class ReleaseTests(unittest.TestCase):
         self.addCleanup(private.stop)
         self.root = home / "checkout/infra"
         self.root.mkdir(parents=True)
-        self.runtime = home / ".local/share/kdp/dev"
+        self.runtime = release.private_dir(self.root.parent)
         self.lock = self.runtime / "release.json"
         git = patch("scripts.release.subprocess.check_output", return_value=REVISION + "\n")
         self.head = git.start()
@@ -49,6 +49,10 @@ class ReleaseTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(name)
             self.sources.append(path.read_bytes())
+        policy = self.root.parent / release.POLICY_DIR / "url-shortener.yaml"
+        policy.parent.mkdir(parents=True)
+        policy.write_bytes(b"shortener rules")
+        self.sources.append(policy.read_bytes())
         self.body = json.dumps(MANIFEST).encode()
         self.image = reference(self.body)
         self.expected = {"repo": REPO, "image": self.image, "revision": REVISION}
@@ -58,6 +62,14 @@ class ReleaseTests(unittest.TestCase):
         self.response = self.network.return_value.getresponse.return_value
         self.response.status = 200
         self.response.read.side_effect = [*self.sources, TOKEN, self.body]
+
+    def test_separate_checkouts_never_reuse_a_release_lock(self):
+        release.prepare(self.root, REPO, self.image)
+        other = self.root.parent.parent / "other/infra"
+        other.mkdir(parents=True)
+        self.assertNotEqual(self.runtime, release.private_dir(other.parent))
+        with self.assertRaisesRegex(SystemExit, "release.json"):
+            release.load(other)
 
     def test_anonymous_verification_and_offline_load(self):
         (self.root.parent / "deploy/shortener/unrelated.yaml").touch()
@@ -71,8 +83,9 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(json.loads(self.lock.read_bytes()), self.expected)
         calls = self.network.return_value.request.call_args_list
         self.assertEqual(len(calls), len(self.sources) + 2)
-        for call, name in zip(calls[:-2], release.SOURCES, strict=True):
+        for call, name in zip(calls[:-3], release.SOURCES, strict=True):
             self.assertEqual(call.args, ("GET", f"/example-owner/demo-platform/{REVISION}/deploy/shortener/{name}"))
+        self.assertEqual(calls[-3].args, ("GET", f"/example-owner/demo-platform/{REVISION}/deploy/platform/network-policies/url-shortener.yaml"))
         self.assertIn("scope=repository%3Aexample-owner%2Fgo-url-shortener%3Apull", calls[-2].args[1])
         self.assertTrue(all("Authorization" not in call.kwargs["headers"] for call in calls[:-1]))
         self.assertEqual(calls[-1].args[1], f"/v2/{PACKAGE}/manifests/{self.image.split('@')[1]}")
@@ -143,7 +156,9 @@ class ReleaseTests(unittest.TestCase):
         shutil.copytree(Path(__file__).resolve().parents[1] / "deploy/http-service", chart)
         self.assertCountEqual([p.relative_to(chart).as_posix() for p in chart.rglob("*") if p.is_file()],
                               release.HTTP_SOURCES)
-        self.response.read.side_effect = [(chart / name).read_bytes() for name in release.HTTP_SOURCES]
+        policy = self.root.parent / release.POLICY_DIR / "http-service.yaml"
+        policy.write_bytes(b"HTTP rules")
+        self.response.read.side_effect = [(chart / name).read_bytes() for name in release.HTTP_SOURCES] + [policy.read_bytes()]
         lock = release.prepare(self.root, REPO, None, "http-service")
         self.assertEqual(lock, {"repo": REPO, "revision": REVISION, "workload": "http-service"})
         self.assertEqual(release.load(self.root), lock)
@@ -155,6 +170,7 @@ class ReleaseTests(unittest.TestCase):
             release.stage_argo(self.root, lock)
         release.stage_argo(self.root, lock, check=True)
         app = yaml.safe_load((cache / "application.yaml").read_text())
+        self.check_network(cache, "http-service", ["lab-dev"])
         self.assertEqual(app["metadata"]["name"], "http-service")
         git = app["spec"]["source"]
         self.assertEqual(git, {"repoURL": REPO, "targetRevision": REVISION, "path": "deploy/http-service",
@@ -176,7 +192,7 @@ class ReleaseTests(unittest.TestCase):
             release.stage_argo(self.root, self.expected)
             release.stage_argo(self.root, self.expected)  # Reuse the three verified CRDs.
         checks = (cache / "SHA256SUMS").read_text().splitlines()
-        self.assertEqual(len(checks), 7)
+        self.assertEqual(len(checks), 10)
         for check in checks:
             digest, name = check.split()
             self.assertEqual(sha256((cache / name).read_bytes()).hexdigest(), digest)
@@ -200,10 +216,43 @@ class ReleaseTests(unittest.TestCase):
             release.stage_argo(self.root, self.expected, check=True)
         self.network.assert_not_called()
 
+    def test_wrong_policy_stops_before_release_lock(self):
+        self.response.read.side_effect = [*self.sources[:-1], b"different policy"]
+        with self.assertRaisesRegex(SystemExit, "network policies"):
+            release.prepare(self.root, REPO, self.image)
+        self.assertFalse(self.lock.exists())
+
+    def check_network(self, cache, workload, namespaces):
+        project = yaml.safe_load((cache / "network-project.yaml").read_text())
+        app = yaml.safe_load((cache / "network-application.yaml").read_text())
+        cluster = yaml.safe_load((cache / "cluster.yaml").read_text())
+        self.assertEqual(cluster["stringData"]["namespaces"], ",".join(namespaces))
+        self.assertEqual(cluster["stringData"]["clusterResources"], "false")
+        self.assertEqual(project["metadata"]["name"], "platform-network")
+        self.assertEqual(project["spec"]["sourceRepos"], [REPO])
+        self.assertEqual(project["spec"]["clusterResourceBlacklist"], [{"group": "*", "kind": "*"}])
+        self.assertEqual(project["spec"]["namespaceResourceWhitelist"],
+                         [{"group": "networking.k8s.io", "kind": "NetworkPolicy"}])
+        self.assertEqual(project["spec"]["destinations"], [
+            {"namespace": ns, "server": "https://kubernetes.default.svc"} for ns in namespaces
+        ])
+        self.assertEqual(app["metadata"]["name"], "network-policy")
+        self.assertEqual(app["metadata"]["labels"]["app.kubernetes.io/managed-by"], "kdp-bootstrap")
+        spec = app["spec"]
+        self.assertEqual(spec["project"], project["metadata"]["name"])
+        self.assertEqual(spec["destination"], project["spec"]["destinations"][0])
+        self.assertEqual(spec["source"], {
+            "repoURL": REPO, "targetRevision": REVISION, "path": "deploy/platform/network-policies",
+            "directory": {"include": workload + ".yaml"},
+        })
+        self.assertEqual(spec["syncPolicy"]["automated"], {"selfHeal": True, "prune": False})
+        self.assertIn("FailOnSharedResource=true", spec["syncPolicy"]["syncOptions"])
+
     def test_scoped_project_and_release_a(self):
         cache = self.argo_fixture()
         with redirect_stdout(io.StringIO()):
             release.stage_argo(self.root, self.expected)
+        self.check_network(cache, "url-shortener", ["lab-dev", "lab-dev-db"])
         project = yaml.safe_load((cache / "project.yaml").read_text())
         app = yaml.safe_load((cache / "application.yaml").read_text())
         self.assertEqual(app["metadata"]["labels"]["app.kubernetes.io/managed-by"], "kdp-bootstrap")

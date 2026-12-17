@@ -13,6 +13,10 @@ from scripts.cluster_client import Client
 
 PROJECT = "example-delivery-dev"
 APPLICATION = r.ARGO + "/url-shortener"
+POLICY_APP = r.ARGO + "/network-policy"
+LOCK = {"repo": "https://github.com/example/platform.git", "revision": "a" * 40}
+HTTP = {**LOCK, "workload": "http-service"}
+LOCK["image"] = "ghcr.io/example/go-url-shortener@sha256:" + "b" * 64
 
 
 class TargetTests(unittest.TestCase):
@@ -36,13 +40,34 @@ class TargetTests(unittest.TestCase):
         self.assertNotIn("private payload", command)
         self.assertEqual(run.call_args.kwargs["stderr"], subprocess.DEVNULL)
 
+def application(name, project, **source):
+    return {
+        "metadata": {"name": name, "namespace": "argocd", "labels": {r.OWNER: r.MANAGER}},
+        "spec": {
+            "project": project,
+            "source": {"repoURL": LOCK["repo"], "targetRevision": LOCK["revision"], **source},
+            "destination": {"namespace": r.APP, "server": "https://kubernetes.default.svc"},
+        },
+    }
+
+
+def policy(namespace, name):
+    tracking = f"network-policy:networking.k8s.io/NetworkPolicy:{namespace}/{name}"
+    return {"metadata": {"name": name, "namespace": namespace, "labels": {r.OWNER: "argocd"},
+                         "annotations": {"argocd.argoproj.io/tracking-id": tracking}}}
+
+
 class Cluster:
     def __init__(self):
         self.crd = True
         self.vpa = None
-        self.application = {
-            "metadata": {"name": "url-shortener", "namespace": "argocd", "labels": {r.OWNER: r.MANAGER}},
-            "spec": {"project": "delivery"},
+        self.application = application("url-shortener", "delivery", path="deploy/shortener/a",
+                                       kustomize={"images": ["shortener.invalid/required-digest=" + LOCK["image"]]})
+        self.policy_app = application("network-policy", "platform-network", path="deploy/platform/network-policies",
+                                      directory={"include": "url-shortener.yaml", "recurse": False, "jsonnet": {}})
+        self.policies = {
+            r.APP: [policy(r.APP, "probe-to-api")],
+            r.DB: [policy(r.DB, "api-to-database"), policy(r.DB, "migrate-to-database")],
         }
         self.claim = {
             "metadata": {"uid": "dev-uid", "namespace": r.DB, "name": r.CLAIM, "labels": {r.OWNER: r.MANAGER}},
@@ -84,10 +109,16 @@ class Cluster:
         if action == "delete":
             if "--wait=true" not in options:
                 raise AssertionError("Expected blocking deletes.")
-            if resource in (APPLICATION, r.ARGO + "/http-service"):
+            if resource in (APPLICATION, r.ARGO + "/http-service", POLICY_APP):
                 if "--cascade=orphan" not in options:
                     raise AssertionError("Detach first.")
-                self.application = None
+                if resource == POLICY_APP:
+                    self.policy_app = None
+                else:
+                    self.application = None
+            elif resource.startswith("networkpolicy/"):
+                name = resource.split("/")[1]
+                self.policies[ns].remove(next(p for p in self.policies[ns] if p["metadata"]["name"] == name))
             elif resource == "pvc/" + r.CLAIM:
                 self.claim = None
             else:
@@ -99,7 +130,10 @@ class Cluster:
         if resource == r.ARGO:
             if not self.crd:
                 raise AssertionError("CRD does not exist.")
-            return json.dumps({"items": [self.application] if self.application else []})
+            return json.dumps({"items": [a for a in (self.policy_app, self.application) if a]})
+        if resource == "networkpolicies.networking.k8s.io":
+            baseline = {"metadata": {"name": "default-deny-ingress", "namespace": ns}}
+            return json.dumps({"items": [baseline, *self.policies[ns]]})
         if resource == r.INVENTORY:
             items = list(self.inventory[ns])
             if self.claim and ns == r.DB:
@@ -128,41 +162,59 @@ class RetirementTests(unittest.TestCase):
             self.addCleanup(mock.stop)
 
     def test_detach_first_wait_for_disk_before_secrets_and_retry(self):
-        r.retire(self.kube, PROJECT)
-        expected = [APPLICATION, *(name for _, name, _ in r.WORKLOADS),
+        r.retire(self.kube, PROJECT, LOCK)
+        expected = [APPLICATION, POLICY_APP, *(name for _, name, _ in r.WORKLOADS),
+                    "networkpolicy/probe-to-api", "networkpolicy/api-to-database", "networkpolicy/migrate-to-database",
                     "pvc/" + r.CLAIM, "wait for disk", *(name for _, name, _ in r.SECRETS)]
         self.assertEqual(self.kube.changes, expected)
-        r.retire(self.kube, PROJECT)
+        r.retire(self.kube, PROJECT, LOCK)
         self.assertEqual(self.kube.changes, expected)
         r.assert_retired(self.kube)
 
     def test_optional_vpa_must_be_retired_explicitly(self):
         self.kube.vpa = "vpa/url-shortener"
         with self.assertRaisesRegex(SystemExit, "VPA"):
-            r.retire(self.kube, PROJECT)
+            r.retire(self.kube, PROJECT, LOCK)
         with self.assertRaisesRegex(SystemExit, "VPA"):
             r.assert_retired(self.kube)
         self.assertFalse(self.kube.changes)
         self.kube.vpa = ""
-        r.retire(self.kube, PROJECT)
+        r.retire(self.kube, PROJECT, LOCK)
 
-    def test_http_retirement_only_touches_the_three_owned_resources(self):
-        with self.assertRaisesRegex(SystemExit, "ownership"):
-            r.retire(self.kube, PROJECT, "http-service")
+    def test_http_retirement_only_touches_http_and_its_policy(self):
+        with self.assertRaisesRegex(SystemExit, "selected workload"):
+            r.retire(self.kube, PROJECT, HTTP)
         self.assertFalse(self.kube.changes)
-        self.kube.application["metadata"]["name"] = "http-service"
+        self.kube.application = application("http-service", "delivery", path="deploy/http-service",
+                                            helm={"valueFiles": ["release-b.yaml"]})
+        self.kube.policy_app["spec"]["source"]["directory"]["include"] = "http-service.yaml"
+        self.kube.policies = {r.APP: [policy(r.APP, "client-to-http")], r.DB: []}
         with self.assertRaisesRegex(SystemExit, "PersistentVolumeClaim"):
-            r.retire(self.kube, PROJECT, "http-service")
+            r.retire(self.kube, PROJECT, HTTP)
         self.assertFalse(self.kube.changes)
         self.kube.claim = self.kube.volume = None
         self.kube.owners = {(ns, resource): owner
                             for ns, resource, owner in r.managed_resources("http-service")}
         self.kube.tracking = {k.replace("url-shortener", "http-service"): v.replace("url-shortener", "http-service")
                               for k, v in self.kube.tracking.items()}
-        r.retire(self.kube, PROJECT, "http-service")
-        self.assertEqual(self.kube.changes, [r.ARGO + "/http-service", "hpa/http-service",
-                                             "deployment/http-service", "service/http-service"])
+        r.retire(self.kube, PROJECT, HTTP)
+        self.assertEqual(self.kube.changes, [r.ARGO + "/http-service", POLICY_APP, "hpa/http-service",
+                                             "deployment/http-service", "service/http-service",
+                                             "networkpolicy/client-to-http"])
         r.assert_retired(self.kube)
+
+    def test_partial_policy_install_and_missing_policy_application(self):
+        self.kube.application = None
+        self.kube.claim = self.kube.volume = None
+        self.kube.owners.clear()
+        self.kube.policies[r.DB] = []
+        r.retire(self.kube, PROJECT, LOCK)
+        self.assertEqual(self.kube.changes, [POLICY_APP, "networkpolicy/probe-to-api"])
+        cluster = Cluster()
+        cluster.policy_app = None
+        r.retire(cluster, PROJECT, LOCK)
+        self.assertNotIn(POLICY_APP, cluster.changes)
+        r.assert_retired(cluster)
 
     def test_orphaned_service_needs_our_exact_tracking_id(self):
         for value in ("", "another:/Service:lab-dev/url-shortener", "url-shortener:/Service:elsewhere/url-shortener"):
@@ -170,17 +222,17 @@ class RetirementTests(unittest.TestCase):
             cluster.application = None
             cluster.tracking["service/url-shortener"] = value
             with self.assertRaisesRegex(SystemExit, "tracking ID"):
-                r.retire(cluster, PROJECT)
+                r.retire(cluster, PROJECT, LOCK)
             self.assertFalse(cluster.changes)
         self.kube.application = None
-        r.retire(self.kube, PROJECT)
+        r.retire(self.kube, PROJECT, LOCK)
         self.assertIn("service/url-shortener", self.kube.changes)
 
     def test_cancel_without_tty_or_correct_project(self):
         with patch("scripts.retire.sys.stdin.isatty", return_value=False), self.assertRaises(SystemExit):
-            r.retire(self.kube, PROJECT)
+            r.retire(self.kube, PROJECT, LOCK)
         with patch("builtins.input", return_value="other"), self.assertRaises(SystemExit):
-            r.retire(self.kube, PROJECT)
+            r.retire(self.kube, PROJECT, LOCK)
         self.assertFalse(self.kube.changes)
 
     def test_ownership_and_reclaim_checked_before_first_delete(self):
@@ -188,6 +240,20 @@ class RetirementTests(unittest.TestCase):
             lambda c: c.application["metadata"].update(finalizers=["resources-finalizer.argocd.argoproj.io"]),
             lambda c: c.application["spec"].update(project="other"),
             lambda c: c.application["metadata"].update(labels={}),
+            lambda c: c.application["spec"]["source"].update(targetRevision="b" * 40),
+            lambda c: c.application["spec"]["source"].update(path="deploy/other"),
+            lambda c: c.application["spec"]["source"].update(kustomize={"images": ["different"]}),
+            lambda c: c.policy_app["spec"]["source"]["directory"].update(recurse=True),
+            lambda c: c.policy_app["metadata"].update(finalizers=["resources-finalizer.argocd.argoproj.io"]),
+            lambda c: c.policy_app["metadata"].update(labels={}),
+            lambda c: c.policy_app["spec"].update(project="delivery"),
+            lambda c: c.policy_app["spec"]["destination"].update(namespace=r.DB),
+            lambda c: c.policy_app["spec"]["source"].update(repoURL="another.git"),
+            lambda c: c.policy_app["spec"]["source"].update(path="another-path"),
+            lambda c: c.policy_app["spec"]["source"]["directory"].update(include="http-service.yaml"),
+            lambda c: c.policies[r.DB][0]["metadata"].update(labels={}),
+            lambda c: c.policies[r.APP][0]["metadata"].update(annotations={}),
+            lambda c: c.policies[r.APP].append(policy(r.APP, "client-to-http")),
             lambda c: c.volume["spec"].update(persistentVolumeReclaimPolicy="Retain"),
             lambda c: c.volume["spec"]["claimRef"].update(uid="previous"),
             lambda c: c.volume["metadata"].update(name="other"),
@@ -199,27 +265,27 @@ class RetirementTests(unittest.TestCase):
             cluster = Cluster()
             change(cluster)
             with self.assertRaises(SystemExit):
-                r.retire(cluster, PROJECT)
+                r.retire(cluster, PROJECT, LOCK)
             self.assertFalse(cluster.changes)
 
     def test_active_pod_prevents_claim_deletion(self):
         self.kube.inventory[r.DB].append({"kind": "Pod", "metadata": {"name": "postgres-0"},
                                           "status": {"phase": "Running"}})
         with self.assertRaisesRegex(SystemExit, "postgres-0"):
-            r.retire(self.kube, PROJECT)
+            r.retire(self.kube, PROJECT, LOCK)
         self.assertTrue(self.kube.claim)
         self.assertTrue(self.kube.volume)
 
     def test_timeout_leaves_secrets_and_retries_volume_wait(self):
         self.kube.failure = True
         with self.assertRaises(subprocess.CalledProcessError):
-            r.retire(self.kube, PROJECT)
+            r.retire(self.kube, PROJECT, LOCK)
         self.assertFalse(self.kube.claim)
         self.assertEqual(len(self.kube.owners), 3)
         with self.assertRaisesRegex(SystemExit, "volume remains"):
             r.assert_retired(self.kube)
         self.kube.failure = False
-        r.retire(self.kube, PROJECT)
+        r.retire(self.kube, PROJECT, LOCK)
         self.assertFalse(self.kube.volume)
         self.assertFalse(self.kube.owners)
 
@@ -227,6 +293,9 @@ class RetirementTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "Applications"):
             r.assert_retired(self.kube)
         self.kube.crd = False
+        with self.assertRaisesRegex(SystemExit, "NetworkPolicy"):
+            r.assert_retired(self.kube)
+        self.kube.policies = {r.APP: [], r.DB: []}
         with self.assertRaisesRegex(SystemExit, "PersistentVolumeClaim"):
             r.assert_retired(self.kube)
         self.kube.volume = self.kube.claim = None

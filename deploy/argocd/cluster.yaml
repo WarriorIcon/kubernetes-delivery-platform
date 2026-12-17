@@ -1,4 +1,5 @@
-# Argo stores cluster registrations as Secrets. No token or kubeconfig is supplied.
+# Template. Release preparation adds lab-dev-db only for the Go workload.
+# No token or kubeconfig is stored here.
 # The controller uses its projected in-cluster service account and namespaced RBAC.
 apiVersion: v1
 kind: Secret

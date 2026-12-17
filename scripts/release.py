@@ -14,6 +14,11 @@ from urllib.parse import urlencode
 
 import yaml
 
+if __package__:
+    from .identity import private_dir
+else:
+    from identity import private_dir
+
 
 DEFAULT_REPO = "https://github.com/WarriorIcon/kubernetes-delivery-platform.git"
 REPO = re.compile(r"https://github\.com/([A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99})\.git")
@@ -24,6 +29,7 @@ SOURCES = ("a/kustomization.yaml", "b/kustomization.yaml", "base/kustomization.y
            "base/deployment.yaml", "base/hpa.yaml", "base/service.yaml")
 HTTP_SOURCES = ("Chart.yaml", "values.yaml", "values.schema.json", "release-b.yaml",
                 "templates/deployment.yaml", "templates/service.yaml", "templates/hpa.yaml")
+POLICY_DIR = "deploy/platform/network-policies"
 MANIFESTS = ("application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json")
 INDEXES = ("application/vnd.oci.image.index.v1+json", "application/vnd.docker.distribution.manifest.list.v2+json")
 
@@ -89,9 +95,9 @@ def _read(path):
     return path.read_bytes()
 
 
-def _runtime():
+def _runtime(root):
     """Keep generated files outside the checkout. Refuse linked directories."""
-    directory = Path.home() / ".local/share/kdp/dev"
+    directory = private_dir(root.parent)
     try:
         if directory.resolve() != directory:
             raise ValueError
@@ -127,7 +133,7 @@ def _binding(root, repo, image, workload="url-shortener"):
 
 def load(root: Path):
     """Read the private release lock without contacting the registry."""
-    path = _runtime() / "release.json"
+    path = _runtime(root) / "release.json"
     try:
         data = json.loads(_read(path))
         if os.name == "posix" and stat.S_IMODE(path.stat().st_mode) != 0o600:
@@ -143,7 +149,7 @@ def load(root: Path):
 def prepare(root: Path, repo: str, image: str, workload="url-shortener"):
     """Check anonymous access before exclusively creating the private release lock."""
     data = _binding(root, repo, image, workload)
-    path = _runtime() / "release.json"
+    path = _runtime(root) / "release.json"
     if (path.exists() or path.is_symlink()) and load(root) != data:
         raise SystemExit("This run is already bound to a different release.")
     if "SSLKEYLOGFILE" in os.environ:
@@ -151,13 +157,14 @@ def prepare(root: Path, repo: str, image: str, workload="url-shortener"):
     public = REPO.fullmatch(repo)[1]
     try:
         folder, sources = ("http-service", HTTP_SOURCES) if workload == "http-service" else ("shortener", SOURCES)
-        for filename in sources:
-            source = f"deploy/{folder}/{filename}"
+        paths = [f"deploy/{folder}/{filename}" for filename in sources]
+        paths.append(f"{POLICY_DIR}/{workload}.yaml")
+        for source in paths:
             local = _read(root.parent / source)
             if _get("raw.githubusercontent.com", f"/{public}/{data['revision']}/{source}") != local:
                 raise ValueError
     except (OSError, ValueError, http.client.HTTPException):
-        raise SystemExit("Check that the workload matches the published GitHub commit at HEAD.") from None
+        raise SystemExit("Check that the workload and its network policies match the published GitHub commit at HEAD.") from None
     try:
         if workload == "url-shortener":
             _verify_image(*IMAGE.fullmatch(image).groups())
@@ -179,9 +186,9 @@ def prepare(root: Path, repo: str, image: str, workload="url-shortener"):
 
 
 def stage_argo(root, lock, *, check=False):
-    """Verify the upstream bytes and resolve the two local templates for release A."""
+    """Verify upstream CRDs and prepare both projects from the same release lock."""
     source = root.parent / "deploy/argocd"
-    cache = _runtime() / "argo-install"
+    cache = _runtime(root) / "argo-install"
     if cache.is_symlink():
         raise SystemExit("Refusing a linked Argo CD directory.")
     pins = yaml.safe_load(_read(source / "upstream.yaml"))
@@ -213,7 +220,21 @@ def stage_argo(root, lock, *, check=False):
         git["kustomize"]["images"] = ["shortener.invalid/required-digest=" + lock["image"]]
         field = "/spec/source/path"
         choices = {"a": "deploy/shortener/a", "b": "deploy/shortener/b"}
-    for name, obj in (("project.yaml", project), ("application.yaml", app)):
+    # The policy Application stays fixed across A/B transitions. Only the Go
+    # example grants the controller any access in the database namespace.
+    network = yaml.safe_load(_read(source / "network-application.yaml"))
+    policy = network["spec"]["source"]
+    policy.update(repoURL=lock["repo"], targetRevision=lock["revision"])
+    policy["directory"]["include"] = lock.get("workload", "url-shortener") + ".yaml"
+    network_project = yaml.safe_load(_read(source / "network-project.yaml"))
+    network_project["spec"]["sourceRepos"] = [lock["repo"]]
+    cluster = yaml.safe_load(_read(source / "cluster.yaml"))
+    if not http_service:
+        network_project["spec"]["destinations"].append({**spec["destination"], "namespace": "lab-dev-db"})
+        cluster["stringData"]["namespaces"] = "lab-dev,lab-dev-db"
+
+    for name, obj in (("project.yaml", project), ("application.yaml", app), ("cluster.yaml", cluster),
+                      ("network-project.yaml", network_project), ("network-application.yaml", network)):
         files[name] = yaml.safe_dump(obj, sort_keys=False).encode()
 
     # kubectl sends the tests and a single release change in one atomic JSON Patch.
@@ -243,7 +264,7 @@ def stage_argo(root, lock, *, check=False):
         else:
             with path.open("xb") as stream:
                 stream.write(body)
-    print("Inspect project.yaml, application.yaml, promote.yaml and rollback.yaml in", cache)
+    print("Review the cluster, both projects, policy and workload Applications, and release patches in", cache)
 
 
 if __name__ == "__main__":

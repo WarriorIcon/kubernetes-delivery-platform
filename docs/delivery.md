@@ -12,10 +12,10 @@ Start after [preparing a release and provisioning GKE](google-cloud.md#choose-a-
 Run once in a fresh cluster. [Session helpers](../scripts/cluster.sh) check the target and release. `kdev` runs kubectl with an explicit kubeconfig, context and server. Review the project, Git SHA, selected workload and `lab-dev` destination. Autopilot provisions capacity as workloads arrive.
 
 ```bash
-source scripts/cluster.sh && kdev get nodes && cat "$argo/application.yaml"
+source scripts/cluster.sh && kdev get nodes && cat "$argo/network-application.yaml" "$argo/application.yaml"
 ```
 
-Review the [Helm values](../deploy/argocd/values-dev.yaml) and [access rules](../deploy/argocd/access.yaml). The [installer](../scripts/install-argo.sh) verifies the chart, creates the CRDs and namespace bindings, installs the controllers and creates the AppProject. Initial scheduling can take several minutes.
+Review the [Helm values](../deploy/argocd/values-dev.yaml), [workload permissions](../deploy/argocd/access.yaml) and [network policies](#network-policies). The [installer](../scripts/install-argo.sh) checks the namespace defaults, installs Argo CD with Helm and creates two restricted projects. It waits for the selected ingress rules to sync before you start the workload. Initial scheduling can take several minutes.
 
 ```bash
 make argo-install
@@ -24,7 +24,27 @@ make argo-install
 <details>
 <summary>Inspect the chart or recover an interrupted installation</summary>
 
-Use `make chart-template | less` to inspect the rendered chart. If installation stops, check `helm status argocd -n argocd --kubeconfig "$KUBECONFIG" --kube-context "$ctx" --kube-apiserver "$server"`, `kdev get crd` and `kdev -n argocd get deploy,sts,svc,pods`. Compare with the install steps. Resume only missing steps. Never force ownership of existing resources.
+Use `make chart-template | less` to inspect the rendered chart. If installation stops, check `helm status argocd -n argocd --kubeconfig "$KUBECONFIG" --kube-context "$ctx" --kube-apiserver "$server"`, `kdev get crd` and `kdev -n argocd get deploy,sts,svc,pods`. Compare with the install steps. Resume only missing steps. If the policy Application exists, inspect it with `kdev -n argocd describe application network-policy` and run `wait_network` after reconciliation. Never adopt existing policies or bypass a failed check.
+
+</details>
+
+## Network policies
+
+Terraform sets [default-deny ingress](../infra/modules/kube-baseline/network_policy.tf) in each provisioned namespace. The [network-policy Application](../deploy/argocd/network-application.yaml) selects **one file** from the same pinned commit as the workload. Promotion and rollback leave it unchanged.
+
+| File | Permitted pod traffic |
+| --- | --- |
+| [http-service.yaml](../deploy/platform/network-policies/http-service.yaml) | `http-client` → `http-service` on the named TCP port `http` in `lab-dev` |
+| [url-shortener.yaml](../deploy/platform/network-policies/url-shortener.yaml) | `probe` → `url-shortener` on TCP 8080. The API in `lab-dev` and migration Job in `lab-dev-db` can reach PostgreSQL in `lab-dev-db` on TCP 5432. |
+
+<details>
+<summary>Inspect live rules and permissions</summary>
+
+Use `kdev -n lab-dev get networkpolicy`. Only the Go example creates `lab-dev-db`. For Go, run `kdev -n lab-dev-db get networkpolicy` and compare `kdev -n lab-dev-db get networkpolicy api-to-database -o yaml` with the source file. Both the source namespace and pod labels must match. A probe pod should be unable to connect directly to PostgreSQL. These rules leave egress unrestricted.
+
+The [delivery project](../deploy/argocd/project.yaml) cannot sync policies. The [network project](../deploy/argocd/network-project.yaml) can sync only NetworkPolicies. Both use the same controller. Its [workload namespace role](../deploy/argocd/network-access.yaml) and [Go-only database role](../deploy/argocd/network-db-access.yaml) limit updates to named exceptions and grant no policy deletion. The [controller cache](https://github.com/argoproj/argo-cd/blob/v3.6.7/gitops-engine/pkg/cache/cluster.go#L1122-L1169) needs matching list and watch permissions for workload kinds across registered namespaces. The database role grants no access to Secrets, logs or exec.
+
+[Kubernetes cannot restrict create by name](https://kubernetes.io/docs/reference/access-authn-authz/rbac/#referring-to-resources). Restrict edits to the projects, Applications and policy sources to trusted operators. Anyone who can set a pod label in an allowed namespace could match a rule. For untrusted tenants, enforce admission controls or isolate the controllers and workloads.
 
 </details>
 
@@ -36,13 +56,13 @@ Use a dedicated terminal for this optional [local tunnel](https://argo-cd.readth
 source scripts/cluster.sh && kdev -n argocd port-forward --address=127.0.0.1 svc/argocd-server 8443:443
 ```
 
-Open `https://127.0.0.1:8443`. Follow the linked initial admin login procedure privately using `kdev`. Rotate the password and remove the initial password Secret. After deploying A, open **Applications** and select `http-service` or `url-shortener`. Watch the source path or Helm values file, resource tree, sync status and health. A healthy Deployment alone cannot tell you which configuration is running.
+Open `https://127.0.0.1:8443`. Follow the linked initial admin login procedure privately using `kdev`. Rotate the password and remove the initial password Secret. Under **Applications**, check that `network-policy` is Synced and Healthy. After deploying A, select `http-service` or `url-shortener`. Watch the source path or Helm values file, resource tree, sync status and health. A healthy Deployment alone cannot tell you which configuration is running.
 
 **Why change the Application?** This Application has automated sync and self-healing enabled. [Argo CD 3.6](https://argo-cd.readthedocs.io/en/release-3.6/user-guide/auto_sync/) requires disabling auto-sync for a historical rollback through **History and Rollback**. The [UI offers to do that](https://github.com/argoproj/argo-cd/blob/v3.6.7/ui/src/app/applications/components/application-details/application-details.tsx#L260-L277). Here we keep auto-sync on and restore the desired source settings. A direct `kubectl rollout undo` can be reversed by the controller.
 
 ## Deploy A
 
-Choose the section that matches the release you prepared. Stay in the operator terminal unless noted.
+Choose the section that matches the release you prepared. Stay in the operator terminal unless noted. Once A is healthy, you can [test allowed and denied connections](#verification-record) before starting the rollout.
 
 ### HTTP service
 
@@ -63,7 +83,7 @@ check_target && test "$workload" = http-service &&
 source scripts/cluster.sh && kdev -n lab-dev port-forward --address=127.0.0.1 svc/http-service 8085:8080
 ```
 
-In the operator terminal, run `curl -fsS http://127.0.0.1:8085/`. Expect version 1.0.0, then 2.0.0, then 1.0.0 for the supplied images. Compare the live pod image with the selected digest. Stop the tunnel with Ctrl+C before each change. This checks one selected pod. The [network policy](../infra/live/dev/platform/network_policy.tf) allows in-cluster traffic to the named HTTP port from `lab-dev` pods labeled `app.kubernetes.io/name=http-client`.
+In the operator terminal, run `curl -fsS http://127.0.0.1:8085/`. Expect version 1.0.0, then 2.0.0, then 1.0.0 for the supplied images. Compare the live pod image with the selected digest. Stop the tunnel with Ctrl+C before each change. This checks one selected pod. The [network policy](../deploy/platform/network-policies/http-service.yaml) allows in-cluster traffic to the named HTTP port from `lab-dev` pods labeled `app.kubernetes.io/name=http-client`.
 
 </details>
 
@@ -172,7 +192,7 @@ check_target && test "$workload" = url-shortener &&
 
 For the shortener, capture the [probe](../deploy/probe/client.py) report marked `"final": true` after 900 seconds. Record the interval, requests, failures and p95. Mark interrupted runs or missed rollouts as incomplete. Preserve the cleanup deadline.
 
-Stop tunnels with Ctrl+C. Inspect `kdev -n argocd get applications.argoproj.io`, `kdev -n lab-dev get all`, `kdev -n lab-dev-db get all,pvc` and `kdev get pv`. Verify the selected workload and project. **Retiring the shortener permanently deletes its database and links.** The HTTP path retires only its own Application, HPA, Deployment and Service.
+Stop tunnels with Ctrl+C. Inspect `kdev -n argocd get applications.argoproj.io`, `kdev -n lab-dev get all` and `kdev get pv`. For Go, also inspect `kdev -n lab-dev-db get all,pvc`. Verify the selected workload and project. **Retiring the shortener permanently deletes its database and links.** Retirement detaches both Applications, removes the selected workload and its tracked allow rules, and leaves the namespace default denies for Terraform. The HTTP path does not touch database storage.
 
 ```bash
 python3 scripts/retire.py
@@ -180,16 +200,58 @@ python3 scripts/retire.py
 
 Verify storage is gone, then [retire the platform and cluster](google-cloud.md#retire-dev-compute). Keep private credentials for retries until cleanup is verified.
 
-**Before another Go deployment**, confirm the old database, Secrets, PVC and backing disk are gone and no restore depends on them. Only then move the entire `~/.local/share/kdp/dev/database/identity` directory into protected storage outside Git. Bootstrap reuses existing credentials, including 90-day certificates. With no remaining database or local identity it creates a fresh set. Never rotate by moving files on an active deployment.
+**Before another Go deployment**, confirm the old database, Secrets, PVC and backing disk are gone and no restore depends on them. Only then move the entire `$dev/database/$project/identity` directory into protected storage outside Git. Bootstrap reuses existing credentials, including 90-day certificates. With no remaining database or local identity it creates a fresh set. Never rotate by moving files on an active deployment.
 
 ## Verification record
 
 Local checks cover rendered permissions, both workload templates and guarded A → B → A changes. The [public shortener image check](https://github.com/WarriorIcon/go-url-shortener/actions/runs/49844142004) passed. Live admission, cluster permissions, traffic, scaling and teardown still require operator verification.
 
+<details>
+<summary>Optional · Test ingress from inside the cluster after A is healthy</summary>
+
+Port forwarding alone cannot establish which pods can connect. In the operator terminal, use a fresh TCP connection for each check. DNS errors, connection refusals and failed exec calls are inconclusive. A timeout is consistent with filtering. Confirm the destination still has ready endpoints.
+
+**HTTP** — This [temporary client](../deploy/checks/http-client.yaml) runs for at most five minutes. Expect a connection with the allowed label. Remove only that label from the temporary pod, allow time for policy propagation and repeat. Expect a timeout. No policy changes are required.
+
+```bash
+check_target && test "$workload" = http-service &&
+  client=$(kdev create -f deploy/checks/http-client.yaml -o name) &&
+  uid=$(kdev -n lab-dev get "${client:?}" -o jsonpath='{.metadata.uid}') &&
+  kdev -n lab-dev wait --for=condition=Ready "$client" --timeout=4m
+```
+
+```bash
+same_client() {
+  [[ ${client:?} == pod/http-check-* ]] &&
+    [[ $(kdev -n lab-dev get "$client" -o jsonpath='{.metadata.uid}') == "${uid:?}" ]]
+}
+connect_http() {
+  same_client && kdev -n lab-dev exec "$client" -- python3 -c \
+    'import socket; socket.create_connection(("http-service", 8080), 4).close(); print("TCP connected")'
+}
+connect_http && same_client && kdev -n lab-dev label "$client" app.kubernetes.io/name-
+```
+
+Run `connect_http` again after label removal. Inspect both results and remove the client, even if the test failed.
+
+```bash
+check_target && same_client && kdev -n lab-dev delete "$client"
+```
+
+**Go** — A working original link and a healthy API establish the normal route. The probe is allowed to reach the API but should time out against PostgreSQL directly.
+
+```bash
+check_target && test "$workload" = url-shortener &&
+  kdev -n lab-dev exec probe -- python3 -c \
+    'import socket; socket.create_connection(("postgres.lab-dev-db.svc.cluster.local", 5432), 4).close(); raise SystemExit("Unexpected PostgreSQL access")'
+```
+
+</details>
+
 ## Release inputs
 
 For an independent HTTP service, edit [values.yaml](../deploy/http-service/values.yaml) and [release-b.yaml](../deploy/http-service/release-b.yaml) in a public fork. Choose distinct, pullable Linux image digests. Set the non-root UID, listening port and health paths. Both versions must work with those settings, a read-only filesystem and no credentials. Test your images separately. Run `helm lint deploy/http-service` and `make check` before publishing.
 
-Prepare the published fork with `make release-ready WORKLOAD=http-service GITOPS_REPO=https://github.com/OWNER/REPO.git`. For the Go path, omit `WORKLOAD` and optionally set `IMAGE=ghcr.io/owner/go-url-shortener@sha256:…` with a full digest. The [AppProject](../deploy/argocd/project.yaml) permits one source repository. Never put sensitive data into Helm values or public Git.
+Prepare the published fork with `make release-ready WORKLOAD=http-service GITOPS_REPO=https://github.com/OWNER/REPO.git`. For the Go path, omit `WORKLOAD` and optionally set `IMAGE=ghcr.io/owner/go-url-shortener@sha256:…` with a full digest. Both AppProjects permit the reviewed source repository. Never put sensitive data into Helm values or public Git.
 
-The helper writes `release.json` and `argo-install/` under `~/.local/share/kdp/dev/`. After retiring an old run, archive only those two items outside Git before changing commit or workload. Never replace the lock during an active release.
+The helper writes `release.json` and `argo-install/` under [the checkout’s private profile](google-cloud.md#local-profile) (`$dev` in the session shell). After retiring an old run, archive only those two items outside Git before changing commit or workload. Never replace the lock during an active release.

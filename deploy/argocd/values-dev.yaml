@@ -69,7 +69,7 @@ redisSecretInit:
     requests: {cpu: 50m, memory: 128Mi}
     limits: {cpu: 500m, memory: 256Mi}
 
-# The operator creates one Application directly. This chart always renders
+# The operator creates both Applications directly. This chart always renders
 # the ApplicationSet Deployment, so leave it scaled to zero.
 applicationSet:
   replicas: 0

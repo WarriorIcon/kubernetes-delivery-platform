@@ -1,0 +1,57 @@
+# Allow the controller to reconcile ingress rules for the selected workload.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: network-policy-reader
+  namespace: lab-dev
+rules:
+  - apiGroups: [networking.k8s.io]
+    resources: [networkpolicies]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: network-policy-reader
+  namespace: lab-dev
+subjects:
+  - kind: ServiceAccount
+    name: argocd-application-controller
+    namespace: argocd
+  - kind: ServiceAccount
+    name: argocd-server
+    namespace: argocd
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: network-policy-reader
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: network-policy-reconciler
+  namespace: lab-dev
+rules:
+  # Kubernetes cannot restrict create by name. Review the pinned source before sync.
+  - apiGroups: [networking.k8s.io]
+    resources: [networkpolicies]
+    verbs: [create]
+  # Only the operator deletes policies. The baseline stays under Terraform control.
+  - apiGroups: [networking.k8s.io]
+    resources: [networkpolicies]
+    resourceNames: [probe-to-api, client-to-http]
+    verbs: [update, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: network-policy-reconciler
+  namespace: lab-dev
+subjects:
+  - kind: ServiceAccount
+    name: argocd-application-controller
+    namespace: argocd
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: network-policy-reconciler

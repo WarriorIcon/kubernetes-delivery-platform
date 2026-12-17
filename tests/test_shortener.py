@@ -43,36 +43,6 @@ class ShortenerTests(unittest.TestCase):
                 overlay.write_text(yaml.safe_dump(config))
                 cls.releases[phase] = render(overlay.parent)
 
-    def test_controller_writes_only_api_kinds_and_no_static_cluster_credential(self):
-        cluster = yaml.safe_load(((DEPLOY / "argocd") / "cluster.yaml").read_text())
-        self.assertEqual(cluster["stringData"], {
-            "name": "in-cluster", "namespaces": "lab-dev", "clusterResources": "false",
-            "server": "https://kubernetes.default.svc", "config": "{}",
-        })
-        roles, permissions = {}, {}
-        for obj in yaml.safe_load_all(((DEPLOY / "argocd") / "access.yaml").read_text()):
-            self.assertEqual(obj["metadata"]["namespace"], "lab-dev")
-            if obj["kind"] == "Role":
-                roles[obj["metadata"]["name"]] = obj["rules"]
-                continue
-            self.assertEqual(obj["kind"], "RoleBinding")
-            self.assertEqual(obj["roleRef"]["kind"], "Role")
-            for subject in obj["subjects"]:
-                self.assertEqual((subject["kind"], subject["namespace"]), ("ServiceAccount", "argocd"))
-                grants = permissions.setdefault(subject["name"], {})
-                for rule in roles[obj["roleRef"]["name"]]:
-                    for group in rule["apiGroups"]:
-                        for resource in rule["resources"]:
-                            grants.setdefault((group, resource), set()).update(rule["verbs"])
-        read = {"get", "list", "watch"}
-        reconcile = read | {"create", "update", "patch", "delete"}
-        managed = {("apps", "deployments"), ("", "services"), ("autoscaling", "horizontalpodautoscalers")}
-        visible = managed | {("", "pods"), ("", "events"), ("apps", "replicasets")}
-        self.assertEqual(permissions, {
-            "argocd-server": {res: read for res in visible},
-            "argocd-application-controller": {res: reconcile if res in managed else read for res in visible},
-        })
-
     def test_only_the_api_internal_service_and_hpa_are_reconciled(self):
         selector = {"app.kubernetes.io/name": "url-shortener"}
         for release in self.releases.values():

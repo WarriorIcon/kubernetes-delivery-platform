@@ -1,6 +1,6 @@
 provider "google" {
   project = var.project_id
-  region  = local.region
+  region  = var.region
 
   default_labels = {
     application = "kubernetes-delivery-platform"

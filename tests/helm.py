@@ -119,8 +119,7 @@ for name, kind in WORKLOADS.items():
 check_ingress(objects)
 require(objects["Deployment", "argocd-applicationset-controller"]["spec"]["replicas"] == 0,
         "unexpected ApplicationSet workload")
-# The controller writes only Argo objects and Events here. Grants to reconcile
-# the application namespace live in deploy/argocd/access.yaml, outside Helm.
+# This chart's Role is confined to argocd. Check destination grants in test_argocd_rbac.py.
 require(objects["Role", "argocd-application-controller"]["rules"] == [
     {"apiGroups": [""], "resources": ["secrets", "configmaps"], "verbs": ["get", "list", "watch"]},
     {"apiGroups": ["argoproj.io"], "resources": ["applications", "applicationsets", "appprojects"],

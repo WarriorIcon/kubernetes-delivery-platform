@@ -10,10 +10,10 @@ import sys
 from tempfile import TemporaryDirectory
 
 from .gke_target import verify_target
-from .identity import verify_identity
+from .identity import private_dir, verify_identity
 
 LAYERS = ("foundation", "cluster", "platform", "cloud-run")
-PRIVATE = Path.home() / ".local/share/kdp/dev"
+PRIVATE = private_dir()
 
 
 def output(path, key):
@@ -133,7 +133,8 @@ def check_checkout(root):
         raise SystemExit("Use the checkout's default Git directory and index.")
     bootstrap = root / "bootstrap/dev"
     backend = bootstrap / "backend.gcs.tf"
-    files = [backend, bootstrap / "terraform.tfvars", root / "live/dev/cluster/terraform.tfvars"]
+    files = [backend, bootstrap / "terraform.tfvars", root / "live/dev/cluster/terraform.tfvars",
+             root / "live/dev/cloud-run/terraform.tfvars"]
     for layer in ("bootstrap", *LAYERS):
         path = bootstrap if layer == "bootstrap" else root / "live/dev" / layer
         if not path.is_dir() or path.resolve() != path:
@@ -176,9 +177,9 @@ def preflight(root):
 
 
 def check_inputs(path, allowed="upstream.auto.tfvars.json"):
-    """The cluster root also accepts an optional local worker configuration."""
+    """Allow local overrides only in roots with documented configuration options."""
     names = {allowed}
-    if path.name == "cluster":
+    if path.name in ("cluster", "cloud-run"):
         names.add("terraform.tfvars")
     for pattern in ("terraform.tfvars", "terraform.tfvars.json", "*.auto.tfvars", "*.auto.tfvars.json"):
         for file in path.glob(pattern):
@@ -187,17 +188,20 @@ def check_inputs(path, allowed="upstream.auto.tfvars.json"):
 
 
 def cluster_settings(path):
-    """Ask Terraform to resolve cluster defaults and any local overrides."""
-    keys = ("mode", "region", "zone", "machine_type", "node_count")
+    return _settings(path, ("mode", "region", "zone", "machine_type", "node_count"))
+
+
+def _settings(path, keys, *flags):
+    """Ask Terraform to resolve defaults and local overrides without printing them."""
     expression = "jsonencode({ " + ", ".join(f"{key} = var.{key}" for key in keys) + " })"
     encoded = subprocess.check_output(
-        ["terraform", "console", "-no-color"], input=expression + "\n", cwd=path, text=True,
+        ["terraform", "console", "-no-color", *flags], input=expression + "\n", cwd=path, text=True,
         stderr=subprocess.DEVNULL, timeout=60,
     )
     # The console prints the JSON string in quotes.
     settings = json.loads(json.loads(encoded))
     if not isinstance(settings, dict) or set(settings) != set(keys):
-        raise SystemExit("Check the current cluster settings before applying the saved plan.")
+        raise SystemExit("Check the current settings before applying the saved plan.")
     return settings
 
 
@@ -209,6 +213,8 @@ def inputs(root, layer, project, bucket):
         check_backend(previous, bucket, "dev/foundation")
         values["node_service_account"] = output(previous, "node_service_account")
     if layer == "platform":
+        from scripts.release import load
+
         previous = root / "live/dev/cluster"
         check_backend(previous, bucket, "dev/cluster")
         values["location"] = output(previous, "location")
@@ -216,6 +222,8 @@ def inputs(root, layer, project, bucket):
         values["cluster_server"] = verify_target(
             values["kubeconfig_path"], project, values["location"], output(previous, "cluster_name")
         )
+        # Bind namespace creation to the reviewed release, including saved-plan checks.
+        values["enable_database_namespace"] = load(root).get("workload", "url-shortener") == "url-shortener"
     return values
 
 
@@ -236,7 +244,65 @@ def initialize(root, layer, project, bucket):
     print("Ready for a manual plan in", path)
 
 
-def check_layer(root, layer, project, bucket, plan=None):
+# Verify actual traffic independently of a plan's filename and phase variable.
+RUN_PHASES = {"stable": 0, "stage": 0, "canary": 10, "half": 50, "promote": 100, "rollback": 0}
+
+
+def check_traffic(routes, phase, stable, candidate):
+    target = "TRAFFIC_TARGET_ALLOCATION_TYPE_"
+    expected = [(target + "LATEST", "", 100)]
+    if phase != "stable":
+        weight = RUN_PHASES[phase]
+        expected = [(target + "REVISION", revision, percent)
+                    for revision, percent in ((stable, 100 - weight), (candidate, weight)) if percent]
+    actual = [(r.get("type"), r.get("revision") or "", r.get("percent")) for r in routes]
+    if (any(r.get("tag") for r in routes) or len(actual) != len(expected) or set(actual) != set(expected)):
+        raise SystemExit("Planned Cloud Run traffic does not match the approved phase and revisions.")
+
+
+def check_run_plan(path, saved, project, plan, revisions, retire_phase):
+    """Bind rollout approval to the selected service, images and named revisions."""
+    retire = plan == "retire.tfplan"
+    phase = retire_phase if retire else plan.removesuffix(".tfplan")
+    if phase not in RUN_PHASES or len(revisions) != {"stable": 0, "stage": 1}.get(phase, 2):
+        raise SystemExit("Check the phase and pass the recorded revision names in order.")
+    keys = ("service_name", "region", "account_id", "stable_image", "candidate_image")
+    expected = _settings(path, keys, "-var=phase=stable", "-var=stable_revision=", "-var=candidate_revision=")
+    stable, candidate = (*revisions, "", "")[:2]
+    expected.update(phase=phase, stable_revision=stable, candidate_revision=candidate)
+    if any(saved["variables"][key]["value"] != value for key, value in expected.items()):
+        raise SystemExit("Cloud Run inputs or revisions differ from the saved plan. Review and re-plan.")
+
+    service = "module.service.google_cloud_run_v2_service.this"
+    targets = {
+        "google_project_service.run": {"service": "run.googleapis.com"},
+        "module.service.google_service_account.runtime": {"account_id": expected["account_id"]},
+        service: {"name": expected["service_name"], "location": expected["region"]},
+    }
+    allowed = "delete" if retire else "create" if phase == "stable" else "update"
+    changed = False
+    for item in saved.get("resource_changes", []):
+        address, change = item["address"], item["change"]
+        if address not in targets:
+            raise SystemExit("Unexpected resource in the Cloud Run plan.")
+        action = change["actions"]
+        if action != ["no-op"] or retire:
+            if action != [allowed] or (allowed == "update" and address != service):
+                raise SystemExit("Unexpected Cloud Run action. Check the phase and review replacements.")
+            changed = True
+        values = change["before" if retire else "after"]
+        if values["project"] != project or any(values[k] != v for k, v in targets[address].items()):
+            raise SystemExit("Unexpected project or Cloud Run resource target.")
+        if address == service and not retire:
+            image = expected["stable_image" if phase == "stable" else "candidate_image"]
+            if values["template"][0]["containers"][0]["image"] != image:
+                raise SystemExit("Unexpected Cloud Run revision image.")
+            check_traffic(values.get("traffic") or [], phase, stable, candidate)
+    if not changed:
+        raise SystemExit("No Cloud Run changes to apply. Inspect the current service and traffic.")
+
+
+def check_layer(root, layer, project, bucket, plan=None, revisions=(), retire_phase=None):
     """Recheck the generated inputs and their sources before using a saved plan."""
     path = root / "live/dev" / layer
     check_inputs(path)
@@ -255,6 +321,8 @@ def check_layer(root, layer, project, bucket, plan=None):
             expected = expected | cluster_settings(path)
         if any(saved["variables"][key]["value"] != value for key, value in expected.items()):
             raise SystemExit(f"The saved plan targets a different {layer}. Review and re-plan.")
+        if layer == "cloud-run":
+            return check_run_plan(path, saved, project, plan, revisions, retire_phase)
         # Ordinary plans can also replace the cluster or a namespace.
         target = {"cluster": "google_container_cluster", "platform": "kubernetes_namespace_v1"}[layer]
         if plan == "retire.tfplan" or any(
@@ -324,6 +392,14 @@ def refresh_platform(root, project, bucket, previous_location=None):
         raise SystemExit("Expected the original platform inputs.")
     # A location change needs explicit confirmation of the previous target.
     expected = {**current, "cluster_server": old["cluster_server"]}
+    # Only reselect the optional namespace after confirming the old state is empty.
+    if "enable_database_namespace" in current:
+        if "enable_database_namespace" not in old:
+            expected.pop("enable_database_namespace")
+        elif isinstance(old["enable_database_namespace"], bool):
+            expected["enable_database_namespace"] = old["enable_database_namespace"]
+        else:
+            raise SystemExit("Invalid previous namespace selection.")
     if previous_location is not None:
         if not re.fullmatch(r"[a-z]+-[a-z]+[0-9]+(?:-[a-z])?", previous_location):
             raise SystemExit("Expected a previous GKE region or zone.")
@@ -333,7 +409,7 @@ def refresh_platform(root, project, bucket, previous_location=None):
     if old != expected:
         raise SystemExit("Check project, private kubeconfig and previous location before rebinding.")
     if old == current:
-        raise SystemExit("The endpoint is unchanged. Use init platform.")
+        raise SystemExit("The platform target is unchanged. Use init platform.")
     require_empty_platform(path, bucket)
 
     with TemporaryDirectory(dir=path) as tmp:
@@ -358,14 +434,22 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("preflight", "init", "refresh-platform"))
     parser.add_argument("layer", nargs="?", choices=LAYERS)
-    parser.add_argument("--plan", choices=("cluster.tfplan", "platform.tfplan", "retire.tfplan"))
+    parser.add_argument("--plan", help="Recheck the named saved plan before applying.")
+    parser.add_argument("--revisions", nargs="+", default=(), help="Recorded Cloud Run revisions, A then B.")
+    parser.add_argument("--retire-phase", choices=RUN_PHASES, help="Last applied phase for Cloud Run retirement.")
     parser.add_argument("--previous-location", help="Confirm the previous region or zone after retirement.")
     args = parser.parse_args()
     if args.previous_location is not None and args.action != "refresh-platform":
         parser.error("--previous-location requires refresh-platform.")
-    if args.plan and (args.action != "preflight" or args.layer not in ("cluster", "platform")
-                      or args.plan not in (f"{args.layer}.tfplan", "retire.tfplan")):
-        parser.error("--plan requires preflight cluster or platform and the matching plan name.")
+    if args.plan is not None:
+        names = RUN_PHASES if args.layer == "cloud-run" else (args.layer,)
+        if (args.action != "preflight" or args.layer not in ("cluster", "platform", "cloud-run")
+                or args.plan not in {"retire.tfplan", *(name + ".tfplan" for name in names)}):
+            parser.error("--plan requires preflight and a matching cluster, platform or Cloud Run plan.")
+    if args.revisions and (args.layer != "cloud-run" or not args.plan):
+        parser.error("--revisions requires a Cloud Run plan.")
+    if bool(args.retire_phase) != (args.layer == "cloud-run" and args.plan == "retire.tfplan"):
+        parser.error("--retire-phase is required only for a Cloud Run retirement plan.")
     if args.action == "init" and not args.layer:
         parser.error("init requires a layer.")
     if args.action == "refresh-platform" and args.layer:
@@ -386,7 +470,7 @@ def main():
     if args.action == "init":
         initialize(root, args.layer, project, bucket)
     elif args.action == "preflight":
-        check_layer(root, args.layer, project, bucket, args.plan)
+        check_layer(root, args.layer, project, bucket, args.plan, args.revisions, args.retire_phase)
         print("Verified user, project and layer:", account, project, args.layer)
     else:
         refresh_platform(root, project, bucket, args.previous_location)

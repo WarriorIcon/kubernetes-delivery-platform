@@ -70,7 +70,7 @@ help:
 	  'make check           Test locally and validate all five Terraform roots' \
 	  'make chart-template  Render the pinned Argo CD chart locally' \
 	  'make chart-check     Verify Helm images, permissions and Services' \
-	  'make argo-install    Install Argo CD on the verified GKE dev cluster' \
+	  'make argo-install    Install Argo CD and sync the selected ingress rules' \
 	  'make release-ready   Prepare the pinned release (or add WORKLOAD=http-service)' \
 	  'See docs/delivery.md for kubectl and docs/google-cloud.md for Terraform.'
 

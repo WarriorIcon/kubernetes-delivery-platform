@@ -30,6 +30,9 @@ class OperatorTests(unittest.TestCase):
         runtime = patch.object(dev, "PRIVATE", self.private)
         runtime.start()
         self.addCleanup(runtime.stop)
+        release = patch("scripts.release.load", return_value={"workload": "url-shortener"})
+        self.release = release.start()
+        self.addCleanup(release.stop)
         self.live = self.run_dir / "live/dev"
         for rel in ROOTS:
             (self.run_dir / rel).mkdir(parents=True)
@@ -125,6 +128,14 @@ class OperatorTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             dev.check_backend(terraform.parent, BUCKET, "dev/cluster")
 
+    def test_cloud_run_allows_only_the_documented_local_override(self):
+        root = self.live / "cloud-run"
+        (root / "terraform.tfvars").touch()
+        dev.check_inputs(root)
+        (root / "override.auto.tfvars.json").touch()
+        with self.assertRaises(SystemExit):
+            dev.check_inputs(root)
+
     @patch("scripts.dev.check_backend")
     @patch("scripts.dev.output")
     @patch("scripts.dev.subprocess.run")
@@ -138,7 +149,8 @@ class OperatorTests(unittest.TestCase):
             "foundation": {},
             "cloud-run": {},
             "cluster": {"node_service_account": email},
-            "platform": {"location": ZONE, "kubeconfig_path": str(kubeconfig), "cluster_server": SERVER},
+            "platform": {"location": ZONE, "kubeconfig_path": str(kubeconfig), "cluster_server": SERVER,
+                         "enable_database_namespace": True},
         }
         for layer, extra in expected.items():
             dev.initialize(self.run_dir, layer, PROJECT, BUCKET)
@@ -325,6 +337,7 @@ class OperatorTests(unittest.TestCase):
         plan = "platform.tfplan"
         (path / plan).touch()
         values = {"project_id": PROJECT, "location": ZONE, "cluster_server": SERVER,
+                  "enable_database_namespace": True,
                   "kubeconfig_path": str(self.private / "kubeconfig")}
         (path / "upstream.auto.tfvars.json").write_text(json.dumps(values))
         variables = {key: {"value": value} for key, value in values.items()}
@@ -438,6 +451,9 @@ class OperatorTests(unittest.TestCase):
         generated = platform / "upstream.auto.tfvars.json"
         old = json.loads(generated.read_text())
         run.reset_mock()
+        self.release.return_value = {"workload": "http-service"}
+        with self.assertRaisesRegex(SystemExit, "private inputs"):
+            dev.check_layer(self.run_dir, "platform", PROJECT, BUCKET)
         target.return_value = "https://rebuilt.example.gke.goog"
         with self.assertRaisesRegex(SystemExit, "Upstream values changed"):
             dev.initialize(self.run_dir, "platform", PROJECT, BUCKET)
@@ -451,7 +467,8 @@ class OperatorTests(unittest.TestCase):
         ])
         self.assertEqual(pull.call_args.args[0], ["terraform", "state", "pull"])
         self.assertEqual(pull.call_args.kwargs["cwd"], platform)
-        self.assertEqual(json.loads(generated.read_text()), {**old, "cluster_server": target.return_value})
+        self.assertEqual(json.loads(generated.read_text()), {**old, "cluster_server": target.return_value,
+                                                                 "enable_database_namespace": False})
         if os.name == "posix":
             self.assertEqual(generated.stat().st_mode & 0o777, 0o600)
         dev.initialize(self.run_dir, "platform", PROJECT, BUCKET)
@@ -523,3 +540,64 @@ class OperatorTests(unittest.TestCase):
             dev.refresh_platform(self.run_dir, PROJECT, BUCKET)
         run.assert_not_called()
         self.assertEqual(path.read_text(), json.dumps(before))
+
+    @patch("scripts.dev.check_backend")
+    @patch("scripts.dev.subprocess.check_output")
+    def test_cloud_run_saved_plan_requires_target_phase_and_recorded_revisions(self, show, backend):
+        path = self.live / "cloud-run"
+        (path / "upstream.auto.tfvars.json").write_text(json.dumps({"project_id": PROJECT}))
+        settings = {"service_name": "orders", "account_id": "orders-dev", "region": "us-east1",
+                    "stable_image": "image-a", "candidate_image": "image-b"}
+        service = {"project": PROJECT, "location": "us-east1", "name": "orders"}
+        for phase in dev.RUN_PHASES:
+            revisions = ["orders-a", "orders-b"][:{"stable": 0, "stage": 1}.get(phase, 2)]
+            values = {**settings, "project_id": PROJECT, "phase": phase,
+                      "stable_revision": revisions[0] if revisions else "",
+                      "candidate_revision": revisions[1] if len(revisions) == 2 else ""}
+            image = "image-a" if phase == "stable" else "image-b"
+            traffic = [{"type": "TRAFFIC_TARGET_ALLOCATION_TYPE_LATEST", "percent": 100}]
+            if revisions:
+                percent = {"canary": 10, "half": 50, "promote": 100}.get(phase, 0)
+                traffic = [{"type": "TRAFFIC_TARGET_ALLOCATION_TYPE_REVISION", "percent": p, "revision": rev}
+                           for rev, p in zip(revisions, [100 - percent, percent]) if p]
+            after = {**service, "template": [{"containers": [{"image": image}]}], "traffic": traffic}
+            for retire in (False, True):
+                plan = "retire.tfplan" if retire else phase + ".tfplan"
+                (path / plan).touch()
+                action = "delete" if retire else "create" if phase == "stable" else "update"
+                saved = {"variables": {key: {"value": value} for key, value in values.items()},
+                         "resource_changes": [{"address": "module.service.google_cloud_run_v2_service.this",
+                                               "change": {"actions": [action], "after": after, "before": service}}]}
+                show.side_effect = [json.dumps(saved), json.dumps(json.dumps(settings))]
+                dev.check_layer(self.run_dir, "cloud-run", PROJECT, BUCKET, plan, revisions, phase if retire else None)
+                self.assertIn("-var=phase=stable", show.call_args.args[0])
+
+    def test_canary_rejects_full_cutover_wrong_revision_and_tagged_routes(self):
+        route = {"type": "TRAFFIC_TARGET_ALLOCATION_TYPE_REVISION", "percent": 90, "revision": "orders-a"}
+        candidate = {**route, "percent": 10, "revision": "orders-b"}
+        for traffic in ([], [{**candidate, "percent": 100}], [route, {**candidate, "revision": "orders-c"}],
+                        [route, {**candidate, "tag": "direct"}], [route, candidate, candidate]):
+            with self.assertRaisesRegex(SystemExit, "traffic"):
+                dev.check_traffic(traffic, "canary", "orders-a", "orders-b")
+
+    @patch("scripts.dev._settings")
+    def test_cloud_run_rejects_stale_or_destructive_plans(self, console):
+        settings = {"service_name": "orders", "account_id": "orders-dev", "region": "us-east1",
+                    "stable_image": "image-a", "candidate_image": "image-b"}
+        console.side_effect = lambda *args: settings.copy()
+        expected = {**settings, "phase": "stage", "stable_revision": "orders-a", "candidate_revision": ""}
+        service = {"project": PROJECT, "location": "us-east1", "name": "orders",
+                   "template": [{"containers": [{"image": "image-b"}]}]}
+        change = {"actions": ["update"], "after": service}
+        item = {"address": "module.service.google_cloud_run_v2_service.this", "change": change}
+        for overrides, changes in [
+            ({"phase": "promote"}, [item]), ({"stable_revision": "wrong"}, [item]),
+            ({"account_id": "another"}, [item]), ({"candidate_image": "stale"}, [item]),
+            ({}, []), ({}, [{**item, "change": {"actions": ["delete"]}}]),
+            ({}, [{**item, "change": {"actions": ["create", "delete"]}}]),
+            ({}, [{**item, "change": {**change, "after": {**service, "project": "other"}}}]),
+        ]:
+            saved = {"variables": {k: {"value": v} for k, v in {**expected, **overrides}.items()},
+                     "resource_changes": changes}
+            with self.assertRaises(SystemExit):
+                dev.check_run_plan(self.live / "cloud-run", saved, PROJECT, "stage.tfplan", ["orders-a"], None)
