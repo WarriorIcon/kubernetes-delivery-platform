@@ -9,7 +9,24 @@ global:
     # Keep the workload images aligned with the upstream CRDs.
     tag: v3.6.7
   networkPolicy:
-    create: true
+    # The chart's server policy allows all ingress. Keep the UI behind kubectl
+    # port-forward and enable only the repo and Redis component policies.
+    create: false
+    metricsNamespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: argocd
+
+# The chart gates its default deny on global policy creation. Supply it
+# separately so only the selected component policies can allow ingress.
+extraObjects:
+  - apiVersion: networking.k8s.io/v1
+    kind: NetworkPolicy
+    metadata:
+      name: default-deny-ingress
+      namespace: argocd
+    spec:
+      podSelector: {}
+      policyTypes: [Ingress]
 
 configs:
   cm:
@@ -18,10 +35,47 @@ configs:
     resource.respectRBAC: normal
     application.resourceTrackingMethod: annotation
 
+# Size for one small repository on general-purpose Autopilot with bursting.
+# Without requests, each regular container defaults to 500m CPU and 2Gi.
+controller:
+  resources:
+    requests: {cpu: 200m, memory: 512Mi}
+    limits: {cpu: "1", memory: 1Gi}
+
+repoServer:
+  networkPolicy:
+    create: true
+  # The chart's copyutil init container inherits these requests.
+  resources:
+    requests: {cpu: 100m, memory: 256Mi}
+    limits: {cpu: "1", memory: 1Gi}
+
 server:
   service:
     type: ClusterIP
+  resources:
+    requests: {cpu: 100m, memory: 256Mi}
+    limits: {cpu: 500m, memory: 512Mi}
 
+redis:
+  networkPolicy:
+    create: true
+  resources:
+    requests: {cpu: 50m, memory: 128Mi}
+    limits: {cpu: 500m, memory: 256Mi}
+
+redisSecretInit:
+  resources:
+    requests: {cpu: 50m, memory: 128Mi}
+    limits: {cpu: 500m, memory: 256Mi}
+
+# The operator creates one Application directly. This chart always renders
+# the ApplicationSet Deployment, so leave it scaled to zero.
+applicationSet:
+  replicas: 0
+  resources:
+    requests: {cpu: 100m, memory: 256Mi}
+    limits: {cpu: 500m, memory: 512Mi}
 dex:
   enabled: false
 notifications:

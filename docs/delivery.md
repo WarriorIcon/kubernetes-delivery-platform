@@ -1,50 +1,95 @@
-# Roll out and roll back on GKE
+# Deploy, promote and roll back on GKE
 
-Start after [provisioning GKE](google-cloud.md). Stay in the platform repository root. Stop on any error. The [Application](../deploy/argocd/application.yaml) selects a directory at a fixed commit. Argo CD reconciles its Deployment and Service. Kubernetes replaces the pods. The database stays in place.
+Start after [preparing a release and provisioning GKE](google-cloud.md#choose-a-target). Work in Bash at the repository root on the same reviewed commit. Choose one workload per deployment. Stop on any failed check.
+
+| Release | A → B → A | Verification |
+| --- | --- | --- |
+| [HTTP service](#http-service) | Helm switches between two pinned image digests. | Check the image and response version after each rollout. |
+| [Go URL shortener](#go-url-shortener) | Kustomize changes a destination rule. The image stays fixed. | Check the API and follow one PostgreSQL link during both rollouts. |
 
 ## Install Argo CD
 
-Use a fresh, dedicated cluster. [Session helpers](../scripts/cluster.sh) verify the account, cluster and generated files. `kdev` is kubectl with the verified kubeconfig, context and server. Check the target, Git SHA, image digest and `lab-dev` destination.
+Run once in a fresh cluster. [Session helpers](../scripts/cluster.sh) check the target and release. `kdev` runs kubectl with an explicit kubeconfig, context and server. Review the project, Git SHA, selected workload and `lab-dev` destination. Autopilot provisions capacity as workloads arrive.
 
 ```bash
 source scripts/cluster.sh && kdev get nodes && cat "$argo/application.yaml"
 ```
 
-Inspect the [dev values](../deploy/argocd/values-dev.yaml) with `make chart-template | less` and press `q` to exit. The [installer](../scripts/install-argo.sh) verifies the chart checksum and checks its rendered permissions. It creates the three pinned CRDs, [scoped access](../deploy/argocd/access.yaml) and cluster registration with kubectl, installs the controllers with Helm, then creates the [AppProject](../deploy/argocd/project.yaml). Run it once.
+Review the [Helm values](../deploy/argocd/values-dev.yaml) and [access rules](../deploy/argocd/access.yaml). The [installer](../scripts/install-argo.sh) verifies the chart, creates the CRDs and namespace bindings, installs the controllers and creates the AppProject. Initial scheduling can take several minutes.
 
 ```bash
 make argo-install
 ```
 
 <details>
-<summary>Open the optional dashboard or diagnose a partial install</summary>
+<summary>Inspect the chart or recover an interrupted installation</summary>
 
-In a second terminal run `source scripts/cluster.sh && kdev -n argocd port-forward --address=127.0.0.1 svc/argocd-server 8443:443`. Open https://127.0.0.1:8443. Follow the [admin login procedure](https://argo-cd.readthedocs.io/en/stable/getting_started/) privately with `kdev`. Rotate the password and remove the initial password Secret. Close the tunnel with Ctrl+C.
-
-If installation stops, check `helm status argocd -n argocd --kubeconfig "$KUBECONFIG" --kube-context "$ctx" --kube-apiserver "$server"`. Inspect `kdev get crd` and `kdev -n argocd get deploy,sts,svc,pods`. Compare the [install steps](../scripts/install-argo.sh) with the resources you created. Resume only missing steps on your dedicated cluster. Never force ownership of existing resources. Keep the dashboard private.
+Use `make chart-template | less` to inspect the rendered chart. If installation stops, check `helm status argocd -n argocd --kubeconfig "$KUBECONFIG" --kube-context "$ctx" --kube-apiserver "$server"`, `kdev get crd` and `kdev -n argocd get deploy,sts,svc,pods`. Compare with the install steps. Resume only missing steps. Never force ownership of existing resources.
 
 </details>
 
-## Deploy A
+## Watch in the dashboard
 
-[Database bootstrap](../scripts/database.py) creates TLS credentials, a PostgreSQL StatefulSet and a migration Job. Check that the claim is Bound and the Job completed. The [probe](../deploy/probe/client.py) runs inside the cluster.
+Use a dedicated terminal for this optional [local tunnel](https://argo-cd.readthedocs.io/en/release-3.6/getting_started/). Keep it separate from the operator and probe terminals.
 
 ```bash
-python3 scripts/database.py bootstrap &&
-  kdev -n lab-dev-db get sts,pvc,job &&
-  kdev -n lab-dev create -k deploy/probe &&
-  kdev -n lab-dev wait --for=condition=Ready pod/probe --timeout=150s
+source scripts/cluster.sh && kdev -n argocd port-forward --address=127.0.0.1 svc/argocd-server 8443:443
 ```
 
-Recheck the migration against the current disk and digest. Create the Application only when both resource names are free. At each step `wait_release` checks the compared path, commit, sync, health and rollout. Confirm two Ready replicas with the expected label and image.
+Open `https://127.0.0.1:8443`. Follow the linked initial admin login procedure privately using `kdev`. Rotate the password and remove the initial password Secret. After deploying A, open **Applications** and select `http-service` or `url-shortener`. Watch the source path or Helm values file, resource tree, sync status and health. A healthy Deployment alone cannot tell you which configuration is running.
+
+**Why change the Application?** This Application has automated sync and self-healing enabled. [Argo CD 3.6](https://argo-cd.readthedocs.io/en/release-3.6/user-guide/auto_sync/) requires disabling auto-sync for a historical rollback through **History and Rollback**. The [UI offers to do that](https://github.com/argoproj/argo-cd/blob/v3.6.7/ui/src/app/applications/components/application-details/application-details.tsx#L260-L277). Here we keep auto-sync on and restore the desired source settings. A direct `kubectl rollout undo` can be reversed by the controller.
+
+## Deploy A
+
+Choose the section that matches the release you prepared. Stay in the operator terminal unless noted.
+
+### HTTP service
+
+<details>
+<summary>Start a stateless workload without the database or GHCR</summary>
+
+Prepare this path with `make release-ready WORKLOAD=http-service` before provisioning. Check [release A](../deploy/http-service/values.yaml) and [release B](../deploy/http-service/release-b.yaml). The sample uses two public Google `hello-app` images. No database setup, PVC or shortener repository is required.
 
 ```bash
-check_target && python3 scripts/database.py verify &&
-  existing=$(kdev -n lab-dev get deployment/url-shortener service/url-shortener --ignore-not-found -o name) &&
+check_target && test "$workload" = http-service &&
+  existing=$(kdev -n lab-dev get deployment/http-service service/http-service hpa/http-service --ignore-not-found -o name) &&
   test -z "$existing" && kdev create -f "$argo/application.yaml" && wait_release a
 ```
 
-Seed **one** link. Keep this terminal open. `check_link` verifies the same volume, redirect and destination policy. Expect 307 and 422.
+**After each phase**, start a fresh tunnel in a second terminal. A previous tunnel may still point to an old pod.
+
+```bash
+source scripts/cluster.sh && kdev -n lab-dev port-forward --address=127.0.0.1 svc/http-service 8085:8080
+```
+
+In the operator terminal, run `curl -fsS http://127.0.0.1:8085/`. Expect version 1.0.0, then 2.0.0, then 1.0.0 for the supplied images. Compare the live pod image with the selected digest. Stop the tunnel with Ctrl+C before each change. This checks one selected pod. The [network policy](../infra/live/dev/platform/network_policy.tf) allows in-cluster traffic to the named HTTP port from `lab-dev` pods labeled `app.kubernetes.io/name=http-client`.
+
+</details>
+
+### Go URL shortener
+
+<details>
+<summary>Initialize PostgreSQL and check the original link</summary>
+
+Prepare this path with `make release-ready` before provisioning. [Bootstrap PostgreSQL](../scripts/database.py) with TLS, a StatefulSet and a migration Job. Confirm that the claim is Bound and the Job completed.
+
+```bash
+test "$workload" = url-shortener && python3 scripts/database.py bootstrap &&
+  kdev -n lab-dev-db get sts,pvc,job &&
+  kdev -n lab-dev create -k deploy/probe &&
+  kdev -n lab-dev wait --for=condition=Ready pod/probe --timeout=8m
+```
+
+Recheck the migration against the current volume and image. Create the Application only when its resource names are free.
+
+```bash
+check_target && python3 scripts/database.py verify &&
+  existing=$(kdev -n lab-dev get deployment/url-shortener service/url-shortener hpa/url-shortener --ignore-not-found -o name) &&
+  test -z "$existing" && kdev create -f "$argo/application.yaml" && wait_release a
+```
+
+Seed one link. Keep this terminal open. `check_link` verifies the volume identity, redirect and rule.
 
 ```bash
 claim=$(kdev -n lab-dev-db get pvc data-postgres-0 -o jsonpath='{.metadata.uid}') &&
@@ -52,48 +97,99 @@ claim=$(kdev -n lab-dev-db get pvc data-postgres-0 -o jsonpath='{.metadata.uid}'
   echo "$original" && check_link a
 ```
 
-## Promote and roll back
-
-In **terminal two**, paste the original `/r/…` path. Wait for the first progress report.
+In a separate probe terminal, paste the original `/r/…` path. Wait for the first progress report before promotion.
 
 ```bash
 source scripts/cluster.sh && read -r -p 'Original path: ' original &&
   kdev -n lab-dev exec probe -- python3 -u /probe/client.py watch "${original:?}" --seconds 900
 ```
 
-In **terminal one**, review `$argo/promote.yaml`. The patch verifies the expected owner, project, destination and source before selecting B. Expect **307 and 201**.
+</details>
+
+## Promote and roll back
+
+The [release helper](../scripts/release.py) prepares two JSON patches. Each checks ownership, project, destination and current source. Only the Helm values file or Kustomize path changes. Both choices live at the same pinned commit. The operator updates the live Application, Argo CD reconciles it, and Kubernetes rolls the pods.
+
+| Expected observation | A | B | Restored A |
+| --- | --- | --- | --- |
+| HTTP values file | `values.yaml` | `release-b.yaml` | `values.yaml` |
+| Go overlay | `deploy/shortener/a` | `deploy/shortener/b` | `deploy/shortener/a` |
+| Create a link to `example.org` | 422 | 201 | 422 |
+| Follow the original link | 307 | 307 | 307 |
+
+Inspect `$argo/promote.yaml`. Promote B from the operator terminal.
 
 ```bash
 check_target && kdev -n argocd patch "$app" --type=json --patch-file "$argo/promote.yaml" &&
-  wait_release b && check_link b
+  wait_release b
 ```
 
-Roll back by restoring A in Argo CD. Direct Deployment edits can be reversed by self-healing. Expect **307 and 422**. Both releases use the same binary.
+Check the HTTP version through a fresh tunnel or run `check_link b` for the shortener. Verify the image, HPA and ready replicas. If B fails, inspect `kdev -n argocd describe "$app"` and events. Wait for any active sync to finish. Never bypass a rejected patch.
+
+Inspect `$argo/rollback.yaml`. Restore A even if the B probe failed.
 
 ```bash
 check_target && kdev -n argocd patch "$app" --type=json --patch-file "$argo/rollback.yaml" &&
-  wait_release a && check_link a
+  wait_release a
 ```
 
-If B fails, inspect `kdev -n argocd describe "$app"` and events. Once no sync is active, restore A even if the probe failed. Never bypass a rejected patch or reseed the link. Record the final request count, failures, duration and p95. Report only the measured interval.
+Repeat the HTTP check or run `check_link a`. Confirm the original behavior, **Synced**, **Healthy** and two or more available replicas. The probe must keep checking the same link.
+
+## Inspect scaling
+
+```bash
+kdev -n lab-dev get hpa "$workload" &&
+  kdev -n lab-dev get deployment "$workload" &&
+  kdev -n lab-dev top pods
+```
+
+The HPA targets 70% of requested CPU with 2–3 replicas. Wait for metrics on new pods. A quiet service can stay at two replicas. The rollout surge is separate from scaling. [Review capacity](../infra/live/dev/cluster/README.md#cluster-mode-and-scaling) before load tests.
+
+<details>
+<summary>Optional · Inspect VPA recommendations for the Go API</summary>
+
+Only use this when a VPA recommender is available. [The policy](../deploy/recommendations/shortener-vpa.yaml) uses `Off`, so recommendations leave live resource requests unchanged.
+
+```bash
+check_target && test "$workload" = url-shortener &&
+  kdev get crd verticalpodautoscalers.autoscaling.k8s.io &&
+  vpa_uid=$(kdev create -f deploy/recommendations/shortener-vpa.yaml -o jsonpath='{.metadata.uid}') &&
+  echo "${vpa_uid:?}"
+```
+
+Inspect `kdev -n lab-dev describe vpa url-shortener` after representative traffic. Recommendations may take time. Keep the printed UID. With exclusive access, remove the VPA from the same shell before retirement. Stop if the UID is missing or changed.
+
+```bash
+check_target && test "$workload" = url-shortener &&
+  current=$(kdev -n lab-dev get vpa url-shortener -o jsonpath='{.metadata.uid}') &&
+  test "${current:?}" = "${vpa_uid:?}" &&
+  kdev delete -f deploy/recommendations/shortener-vpa.yaml
+```
+
+</details>
 
 ## Retire the workload
 
-Stop the tunnel. Inspect `kdev -n argocd get applications.argoproj.io`, `kdev -n lab-dev get all`, `kdev -n lab-dev-db get all,pvc` and `kdev get pv`. **Cleanup permanently deletes the demo links.** Confirm the dev project ID when prompted.
+For the shortener, capture the [probe](../deploy/probe/client.py) report marked `"final": true` after 900 seconds. Record the interval, requests, failures and p95. Mark interrupted runs or missed rollouts as incomplete. Preserve the cleanup deadline.
+
+Stop tunnels with Ctrl+C. Inspect `kdev -n argocd get applications.argoproj.io`, `kdev -n lab-dev get all`, `kdev -n lab-dev-db get all,pvc` and `kdev get pv`. Verify the selected workload and project. **Retiring the shortener permanently deletes its database and links.** The HTTP path retires only its own Application, HPA, Deployment and Service.
 
 ```bash
 python3 scripts/retire.py
 ```
 
-Verify the disk is gone. [Retire the platform and cluster](google-cloud.md#retire-dev-compute). Argo CD leaves with the cluster. Preserve database credentials for retries until retirement is verified.
+Verify storage is gone, then [retire the platform and cluster](google-cloud.md#retire-dev-compute). Keep private credentials for retries until cleanup is verified.
+
+**Before another Go deployment**, confirm the old database, Secrets, PVC and backing disk are gone and no restore depends on them. Only then move the entire `~/.local/share/kdp/dev/database/identity` directory into protected storage outside Git. Bootstrap reuses existing credentials, including 90-day certificates. With no remaining database or local identity it creates a fresh set. Never rotate by moving files on an active deployment.
 
 ## Verification record
 
-The [public image check](https://github.com/WarriorIcon/go-url-shortener/actions/runs/49844142004) passed. The dev project and state bucket were provisioned on Google Cloud. Migration to GCS was followed by a no-change plan. Local checks cover Helm rendering, namespace permissions and guarded A → B → A patches. Live GKE delivery, traffic measurements and cleanup remain unverified.
+Local checks cover rendered permissions, both workload templates and guarded A → B → A changes. The [public shortener image check](https://github.com/WarriorIcon/go-url-shortener/actions/runs/49844142004) passed. Live admission, cluster permissions, traffic, scaling and teardown still require operator verification.
 
-<details>
-<summary>Use a public fork or a new release</summary>
+## Release inputs
 
-From a published commit, run `make release-ready GITOPS_REPO=https://github.com/OWNER/REPO.git IMAGE=ghcr.io/OWNER/go-url-shortener@sha256:…` with the lowercase image owner and complete Linux amd64 digest. The helper verifies the [pinned downloads](../deploy/argocd/upstream.yaml) and writes `release.json` and `argo-install/` under `~/.local/share/kdp/dev/`. Keep HEAD fixed during the rollout. After retiring an old run, archive only those two items outside Git before preparing a different release.
+For an independent HTTP service, edit [values.yaml](../deploy/http-service/values.yaml) and [release-b.yaml](../deploy/http-service/release-b.yaml) in a public fork. Choose distinct, pullable Linux image digests. Set the non-root UID, listening port and health paths. Both versions must work with those settings, a read-only filesystem and no credentials. Test your images separately. Run `helm lint deploy/http-service` and `make check` before publishing.
 
-</details>
+Prepare the published fork with `make release-ready WORKLOAD=http-service GITOPS_REPO=https://github.com/OWNER/REPO.git`. For the Go path, omit `WORKLOAD` and optionally set `IMAGE=ghcr.io/owner/go-url-shortener@sha256:…` with a full digest. The [AppProject](../deploy/argocd/project.yaml) permits one source repository. Never put sensitive data into Helm values or public Git.
+
+The helper writes `release.json` and `argo-install/` under `~/.local/share/kdp/dev/`. After retiring an old run, archive only those two items outside Git before changing commit or workload. Never replace the lock during an active release.

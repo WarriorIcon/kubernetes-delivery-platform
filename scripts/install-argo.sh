@@ -29,7 +29,7 @@ echo "Verified Argo CD chart $version and its namespace restrictions."
 
 # Create only the CRDs and bindings outside Helm. Do not adopt an existing installation.
 source scripts/cluster.sh
-kdev get storageclass standard-rwo
+if [[ $workload == url-shortener ]]; then kdev get storageclass standard-rwo; fi
 kdev create namespace argocd
 kdev create -f "$argo/application-crd.yaml" \
   -f "$argo/applicationset-crd.yaml" -f "$argo/appproject-crd.yaml"
@@ -37,6 +37,6 @@ kdev wait --for=condition=Established --timeout=90s \
   crd/{applications,applicationsets,appprojects}.argoproj.io
 kdev create -f deploy/argocd/access.yaml
 kdev create -f deploy/argocd/cluster.yaml
-helm install "${args[@]}" --wait --timeout 6m \
+helm install "${args[@]}" --wait --timeout 12m \
   --kubeconfig "$KUBECONFIG" --kube-context "$ctx" --kube-apiserver "$server"
 kdev create -f "$argo/project.yaml"

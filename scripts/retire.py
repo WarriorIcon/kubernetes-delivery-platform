@@ -11,12 +11,17 @@ else:
 
 APP, DB = "lab-dev", "lab-dev-db"
 ARGO = "applications.argoproj.io"
+VPA = "verticalpodautoscalers.autoscaling.k8s.io"
 CLAIM = "data-postgres-0"
 MANAGER = "kdp-bootstrap"
 OWNER = "app.kubernetes.io/managed-by"
-WORKLOADS = (
-    (APP, "deployment/url-shortener", "argocd"),
-    (APP, "service/url-shortener", "argocd"),
+
+
+def managed_resources(name):
+    return tuple((APP, kind + "/" + name, "argocd") for kind in ("hpa", "deployment", "service"))
+
+
+WORKLOADS = managed_resources("url-shortener") + (
     (APP, "pod/probe", MANAGER),
     (APP, "configmap/probe-client", MANAGER),
     (DB, "job/migrate", MANAGER),
@@ -28,7 +33,7 @@ SECRETS = (
     (DB, "secret/shortener-db", MANAGER),
     (DB, "secret/postgres-server", MANAGER),
 )
-INVENTORY = "deployments,replicasets,statefulsets,daemonsets,replicationcontrollers,cronjobs,jobs,pods,services,pvc"
+INVENTORY = "horizontalpodautoscalers,deployments,replicasets,statefulsets,daemonsets,replicationcontrollers,cronjobs,jobs,pods,services,pvc"
 
 
 def _applications(kube):
@@ -55,8 +60,17 @@ def _volumes(kube):
     return [v for v in volumes if v["spec"].get("claimRef", {}).get("namespace") in (APP, DB)]
 
 
+def _check_vpa(kube):
+    # The optional VPA is operator-managed and may not be installed on Standard.
+    if kube("get", "crd/" + VPA, "--ignore-not-found", "-o", "name").strip():
+        for namespace in (APP, DB):
+            if kube("-n", namespace, "get", VPA, "-o", "name").strip():
+                raise SystemExit("Review and remove the remaining VPA before retirement.")
+
+
 def assert_retired(kube):
     """Block namespace destruction on residual workload resources, even after a partial run."""
+    _check_vpa(kube)
     if _applications(kube):
         raise SystemExit("Retire the Argo CD Applications first.")
     for namespace in (APP, DB):
@@ -95,30 +109,46 @@ def _storage(kube):
     return (claim["metadata"]["uid"] if claim else None, volume["metadata"]["name"] if volume else None)
 
 
-def retire(kube, project):
+def retire(kube, project, workload="url-shortener"):
     """Stop reconciliation, wait for dependent pods, then retire the single-use claim."""
     if not sys.stdin.isatty() or not project:
         raise SystemExit("Workload retirement requires a project and an interactive terminal.")
-    print("Project", project, "will lose the dev API and PostgreSQL database.")
-    print("Deleting data-postgres-0 permanently destroys all links and the underlying disk.")
-    if input("Type the dev project ID to accept irreversible data loss: ") != project:
+    if workload not in ("url-shortener", "http-service"):
+        raise SystemExit("Unexpected workload. Inspect the release lock.")
+    shortener = workload == "url-shortener"
+    resources = WORKLOADS + SECRETS if shortener else managed_resources(workload)
+    print("Retiring", workload, "in project", project)
+    if shortener:
+        print("Deleting data-postgres-0 permanently destroys all links and the underlying disk.")
+    if input("Type the dev project ID to confirm permanent deletion: ") != project:
         raise SystemExit("Cancelled.")
 
+    _check_vpa(kube)
     apps = _applications(kube)
     if apps:
         meta = apps[0]["metadata"]
-        if (len(apps) != 1 or meta["name"] != "url-shortener" or meta.get("finalizers")
+        if (len(apps) != 1 or meta["name"] != workload or meta.get("finalizers")
                 or meta.get("labels", {}).get(OWNER) != MANAGER or apps[0]["spec"]["project"] != "delivery"):
             raise SystemExit("Review Argo CD Application ownership, project and finalizers.")
 
     # Inspect all named targets before the first deletion. Check ownership again at each step.
-    storage = _storage(kube)
-    for target in WORKLOADS + SECRETS:
+    if shortener:
+        storage = _storage(kube)
+    else:
+        _check_inventory(kube, DB)
+    for target in resources:
         owned(kube, *target)
     if apps:
-        _delete(kube, "argocd", ARGO + "/url-shortener", cascade="orphan")
+        _delete(kube, "argocd", ARGO + "/" + workload, cascade="orphan")
     if _applications(kube):
         raise SystemExit("Argo CD still has an Application. Stop before removing workloads.")
+    if not shortener:
+        for target in resources:
+            if owned(kube, *target):
+                _delete(kube, *target[:2])
+        assert_retired(kube)
+        print("HTTP workload retired.")
+        return
     for namespace, resource, manager in WORKLOADS:
         if namespace == DB and resource == "job/migrate":
             _check_inventory(kube, APP)
@@ -145,5 +175,8 @@ def retire(kube, project):
 if __name__ == "__main__":
     from cluster_client import verified
 
-    _, kube = verified()
-    retire(kube, kube.project)
+    import release
+
+    root, kube = verified()
+    lock = release.load(root)
+    retire(kube, kube.project, lock.get("workload", "url-shortener"))

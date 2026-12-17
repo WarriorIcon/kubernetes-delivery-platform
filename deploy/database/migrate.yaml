@@ -7,7 +7,8 @@ metadata:
     app.kubernetes.io/managed-by: kdp-bootstrap
 spec:
   backoffLimit: 2
-  activeDeadlineSeconds: 240
+  # The Job deadline includes node provisioning and the initial image pull.
+  activeDeadlineSeconds: 600
   template:
     metadata:
       labels:

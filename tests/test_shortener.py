@@ -20,6 +20,7 @@ DEPLOY = Path(__file__).resolve().parents[1] / "deploy"
 IMAGE = "ghcr.io/warrioricon/go-url-shortener"
 DIGEST = "sha256:" + "a" * 64
 PATH = "/r/aB0123-_cDeF"
+API_TARGET = {"apiVersion": "apps/v1", "kind": "Deployment", "name": "url-shortener"}
 
 
 def render(directory):
@@ -48,7 +49,7 @@ class ShortenerTests(unittest.TestCase):
             "name": "in-cluster", "namespaces": "lab-dev", "clusterResources": "false",
             "server": "https://kubernetes.default.svc", "config": "{}",
         })
-        roles, writers = {}, set()
+        roles, permissions = {}, {}
         for obj in yaml.safe_load_all(((DEPLOY / "argocd") / "access.yaml").read_text()):
             self.assertEqual(obj["metadata"]["namespace"], "lab-dev")
             if obj["kind"] == "Role":
@@ -58,30 +59,68 @@ class ShortenerTests(unittest.TestCase):
             self.assertEqual(obj["roleRef"]["kind"], "Role")
             for subject in obj["subjects"]:
                 self.assertEqual((subject["kind"], subject["namespace"]), ("ServiceAccount", "argocd"))
+                grants = permissions.setdefault(subject["name"], {})
                 for rule in roles[obj["roleRef"]["name"]]:
-                    self.assertLessEqual(set(rule["resources"]), {"pods", "events", "replicasets", "deployments", "services"})
-                    if set(rule["verbs"]) - {"get", "list", "watch"}:
-                        writers.update((subject["name"], res) for res in rule["resources"])
-        self.assertEqual(writers, {("argocd-application-controller", res) for res in ("deployments", "services")})
+                    for group in rule["apiGroups"]:
+                        for resource in rule["resources"]:
+                            grants.setdefault((group, resource), set()).update(rule["verbs"])
+        read = {"get", "list", "watch"}
+        reconcile = read | {"create", "update", "patch", "delete"}
+        managed = {("apps", "deployments"), ("", "services"), ("autoscaling", "horizontalpodautoscalers")}
+        visible = managed | {("", "pods"), ("", "events"), ("apps", "replicasets")}
+        self.assertEqual(permissions, {
+            "argocd-server": {res: read for res in visible},
+            "argocd-application-controller": {res: reconcile if res in managed else read for res in visible},
+        })
 
-    def test_only_the_api_and_internal_service_are_reconciled(self):
+    def test_only_the_api_internal_service_and_hpa_are_reconciled(self):
         selector = {"app.kubernetes.io/name": "url-shortener"}
         for release in self.releases.values():
-            self.assertCountEqual([obj["kind"] for obj in release], ["Deployment", "Service"])
+            self.assertCountEqual([obj["kind"] for obj in release], ["Deployment", "Service", "HorizontalPodAutoscaler"])
             for obj in release:
                 self.assertEqual(obj["metadata"]["namespace"], "lab-dev")
-                self.assertEqual(obj["metadata"]["name"], "url-shortener")
+                self.assertEqual(obj["metadata"]["name"], API_TARGET["name"])
+                self.assertEqual(obj["metadata"]["labels"]["app.kubernetes.io/managed-by"], "argocd")
+                self.assertNotIn("argocd.argoproj.io/sync-wave", obj["metadata"].get("annotations", {}))
                 spec = obj["spec"]
                 if obj["kind"] == "Service":
                     self.assertEqual(spec["type"], "ClusterIP")
                     self.assertEqual(spec["selector"], selector)
                     self.assertEqual(spec["ports"][0]["port"], 8080)
                     self.assertEqual(spec["ports"][0]["targetPort"], "http")
-                else:
-                    self.assertEqual(spec["replicas"], 2)
+                elif obj["kind"] == "Deployment":
+                    self.assertNotIn("replicas", spec)
                     self.assertEqual(spec["selector"]["matchLabels"], selector)
                     self.assertEqual(spec["strategy"]["rollingUpdate"], {"maxSurge": 1, "maxUnavailable": 0})
                     self.assertGreater(spec["minReadySeconds"], 0)
+
+    def test_hpa_owns_replicas_and_stabilizes_scale_down_across_releases(self):
+        for release in self.releases.values():
+            hpa = next(o for o in release if o["kind"] == "HorizontalPodAutoscaler")
+            self.assertEqual(hpa["apiVersion"], "autoscaling/v2")
+            spec = hpa["spec"]
+            self.assertEqual(spec["scaleTargetRef"], API_TARGET)
+            self.assertEqual((spec["minReplicas"], spec["maxReplicas"]), (2, 3))
+            self.assertEqual(spec["metrics"], [{
+                "type": "Resource",
+                "resource": {"name": "cpu", "target": {"type": "Utilization", "averageUtilization": 70}},
+            }])
+            self.assertEqual(spec["behavior"]["scaleDown"], {
+                "stabilizationWindowSeconds": 300,
+                "policies": [{"type": "Pods", "value": 1, "periodSeconds": 60}],
+            })
+            pod = next(o["spec"]["template"]["spec"] for o in release if o["kind"] == "Deployment")
+            [api] = pod["containers"]
+            self.assertEqual(api["resources"]["requests"], {"cpu": "100m", "memory": "128Mi"})
+
+    def test_optional_vpa_is_recommendation_only(self):
+        vpa = yaml.safe_load((DEPLOY / "recommendations/shortener-vpa.yaml").read_text())
+        self.assertEqual(vpa["apiVersion"], "autoscaling.k8s.io/v1")
+        self.assertEqual(vpa["kind"], "VerticalPodAutoscaler")
+        self.assertEqual(vpa["metadata"]["namespace"], "lab-dev")
+        self.assertEqual(vpa["metadata"]["name"], API_TARGET["name"])
+        self.assertEqual(vpa["metadata"]["labels"]["app.kubernetes.io/managed-by"], "kdp-bootstrap")
+        self.assertEqual(vpa["spec"], {"targetRef": API_TARGET, "updatePolicy": {"updateMode": "Off"}})
 
     def test_release_contract_and_database_access(self):
         for phase, release in self.releases.items():

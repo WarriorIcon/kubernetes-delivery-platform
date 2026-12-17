@@ -5,9 +5,10 @@ metadata:
   labels:
     app.kubernetes.io/managed-by: argocd
 spec:
-  replicas: 2
+  # The HPA owns replicas across releases.
   minReadySeconds: 5
-  progressDeadlineSeconds: 180
+  # Leave time for new node capacity while the previous revision keeps serving.
+  progressDeadlineSeconds: 600
   revisionHistoryLimit: 3
   strategy:
     type: RollingUpdate
@@ -32,7 +33,7 @@ spec:
         fsGroup: 10001
         seccompProfile:
           type: RuntimeDefault
-      # Prefer different nodes while allowing a one-worker development cluster.
+      # Spread replicas when spare capacity is available.
       topologySpreadConstraints:
         - maxSkew: 1
           topologyKey: kubernetes.io/hostname
@@ -56,7 +57,7 @@ spec:
           resources:
             requests:
               cpu: 100m
-              memory: 96Mi
+              memory: 128Mi
             limits:
               cpu: 500m
               memory: 192Mi

@@ -1,10 +1,15 @@
 output "cluster_name" {
-  description = "Name for get-credentials after the worker pool is ready."
+  description = "Name for get-credentials after any Standard worker pool is ready."
   value       = google_container_cluster.this.name
   depends_on  = [google_container_node_pool.workers]
 }
 
 output "location" {
-  description = "Zone of the control plane and worker pool."
+  description = "Autopilot region or Standard zone."
   value       = google_container_cluster.this.location
+}
+
+output "mode" {
+  description = "GKE operating mode."
+  value       = var.mode
 }

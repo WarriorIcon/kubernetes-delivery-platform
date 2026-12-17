@@ -25,13 +25,15 @@ def _named(entries, name, kind):
     return matches[0]
 
 
-def verify_target(kubeconfig, project, zone, name):
+def verify_target(kubeconfig, project, location, name):
     """Return the verified server URL or stop before platform access."""
     path = Path(kubeconfig)
     if not path.is_absolute() or path.is_symlink() or not path.is_file():
         raise SystemExit("Fetch credentials into the dedicated dev kubeconfig first.")
-    if name != "kdp-dev" or not project or not zone:
-        raise SystemExit("Expected the dev cluster, project and zone.")
+    if name != "kdp-dev" or not project or not re.fullmatch(
+        r"[a-z]+-[a-z]+[0-9]+(?:-[a-z])?", location or ""
+    ):
+        raise SystemExit("Expected the dev cluster, project and location.")
 
     # Follow the same named context as the Terraform provider, regardless of current-context.
     view = _read(["kubectl", "config", "view", f"--kubeconfig={path}", "-o", "json"])
@@ -41,7 +43,7 @@ def verify_target(kubeconfig, project, zone, name):
         raise SystemExit("Could not parse the dedicated dev kubeconfig.") from None
     if not isinstance(config, dict):
         raise SystemExit("Expected a kubeconfig object.")
-    context = _named(config.get("contexts"), f"gke_{project}_{zone}_{name}", "context")
+    context = _named(config.get("contexts"), f"gke_{project}_{location}_{name}", "context")
     cluster = _named(config.get("clusters"), context.get("cluster"), "cluster")
 
     # GKE DNS endpoints use public CAs. Reject redirects and alternate trust settings.
@@ -51,7 +53,7 @@ def verify_target(kubeconfig, project, zone, name):
 
     host = _read([
         "gcloud", "container", "clusters", "describe", name,
-        f"--project={project}", f"--zone={zone}",
+        f"--project={project}", f"--location={location}",
         "--format=value(controlPlaneEndpointsConfig.dnsEndpointConfig.endpoint)",
     ]).rstrip("\r\n")
     if len(host) > 253 or not re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+gke\.goog", host):

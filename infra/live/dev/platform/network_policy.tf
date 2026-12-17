@@ -7,6 +7,14 @@ locals {
       target_pod       = "url-shortener"
       target_port      = "8080"
     }
+    # The HTTP starter's named targetPort can map to a custom container port.
+    client-to-http = {
+      source_namespace = "lab-dev"
+      source_pod       = "http-client"
+      target_namespace = "lab-dev"
+      target_pod       = "http-service"
+      target_port      = "http"
+    }
     api-to-database = {
       source_namespace = "lab-dev"
       source_pod       = "url-shortener"

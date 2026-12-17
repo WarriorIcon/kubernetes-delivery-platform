@@ -1,6 +1,6 @@
 locals {
   # Select the expected cluster even if the current kubectl context changes.
-  context = "gke_${var.project_id}_${var.zone}_kdp-dev"
+  context = "gke_${var.project_id}_${var.location}_kdp-dev"
 }
 
 provider "kubernetes" {
