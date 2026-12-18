@@ -1,0 +1,5 @@
+apiVersion: v2
+name: app-of-apps
+description: Register network policy and service Applications for the selected workloads
+type: application
+version: 0.2.0

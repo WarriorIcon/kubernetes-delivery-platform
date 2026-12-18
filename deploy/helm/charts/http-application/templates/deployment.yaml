@@ -1,11 +1,4 @@
-{{- if not (regexMatch "^[a-z]([-a-z0-9]*[a-z0-9])?$" .Release.Name) }}
-{{- fail "Use a lowercase DNS label beginning with a letter as the release name." }}
-{{- end }}
-{{- $requests := .Values.resources.requests }}
-{{- $limits := .Values.resources.limits }}
-{{- if or (gt (trimSuffix "m" $requests.cpu | int) (trimSuffix "m" $limits.cpu | int)) (gt (trimSuffix "Mi" $requests.memory | int) (trimSuffix "Mi" $limits.memory | int)) }}
-{{- fail "CPU and memory requests must fit their limits." }}
-{{- end }}
+{{- include "http-application.validate" . -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -19,6 +12,7 @@ spec:
   minReadySeconds: 5
   progressDeadlineSeconds: 600
   revisionHistoryLimit: 3
+  # Bring up one extra pod and wait for available capacity before scaling down.
   strategy:
     type: RollingUpdate
     rollingUpdate:

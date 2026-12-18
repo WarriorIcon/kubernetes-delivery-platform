@@ -1,0 +1,47 @@
+{{/* Optional image tracking. Only the primary service follows its digest on main. */}}
+{{- if and .Values.imageRepository (eq .Values.phase "a") }}
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: dev-image
+  namespace: argocd
+  labels:
+    app.kubernetes.io/managed-by: kdp-bootstrap
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  generators:
+    - git:
+        repoURL: {{ .Values.repository | quote }}
+        revision: main
+        files:
+          - path: deploy/applications/{{ .Values.primary }}/dev/image.yaml
+  syncPolicy:
+    preserveResourcesOnDeletion: true
+  template:
+    metadata:
+      name: {{ .Values.primary | quote }}
+      namespace: argocd
+      labels:
+        app.kubernetes.io/managed-by: kdp-bootstrap
+        kdp-release: dev-image
+    spec:
+      project: delivery
+      source:
+        repoURL: {{ .Values.repository | quote }}
+        targetRevision: {{ .Values.revision | quote }}
+        path: deploy/helm/charts/http-application
+        helm:
+          valueFiles:
+            - ../../../applications/{{ .Values.primary }}/dev/values.yaml
+          parameters:
+            - name: image
+              forceString: true
+              value: {{ include "app-of-apps.trackedImage" . | quote }}
+      destination:
+        server: https://kubernetes.default.svc
+        namespace: app-dev
+      syncPolicy:
+        automated: {selfHeal: true, prune: false}
+        syncOptions: [FailOnSharedResource=true, CreateNamespace=false]
+{{- end }}

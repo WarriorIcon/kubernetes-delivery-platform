@@ -104,8 +104,8 @@ wait_release() {
 
 wait_service() {
   local name=$1 phase=$2 sha=$3 child="applications.argoproj.io/$1" expected available
-  expected="../../applications/$name/values.yaml"
-  if [[ $phase == b ]]; then expected="../../applications/$name/release-b.yaml"; fi
+  expected="../../../applications/$name/dev/values.yaml"
+  if [[ $phase == b ]]; then expected="../../../applications/$name/dev/release-b.yaml"; fi
   kdev -n argocd wait "$child" --for=create --timeout=5m || return 1
   kdev -n argocd wait "$child" --timeout=10m \
     --for="jsonpath={.status.sync.comparedTo.source.helm.valueFiles[-1]}=$expected" \

@@ -1,3 +1,4 @@
+# Fleet template. Supply the full platform Git SHA before saving this file as YAML.
 apiVersion: argoproj.io/v1alpha1
 kind: ApplicationSet
 metadata:
@@ -6,19 +7,20 @@ metadata:
 spec:
   goTemplate: true
   goTemplateOptions: ["missingkey=error"]
+  # Only cluster registrations carrying both opt-in labels receive Hello World.
   generators:
     - clusters:
         selector:
           matchLabels:
             argocd.argoproj.io/secret-type: cluster
             kdp.example/environment: dev
-            kdp.example/http-service: enabled
+            kdp.example/hello-world: enabled
   # Losing a registration must not cascade deletion to the remote workload.
   syncPolicy:
     preserveResourcesOnDeletion: true
   template:
     metadata:
-      name: 'http-{{ .nameNormalized }}'
+      name: 'hello-world-{{ .nameNormalized }}'
     spec:
       project: fleet-http
       destination:
@@ -26,12 +28,12 @@ spec:
         namespace: app-dev
       source:
         repoURL: https://github.com/WarriorIcon/kubernetes-delivery-platform.git
-        targetRevision: e18af70e134f28bcdf5c7ae864e6ba050ff3674c
-        path: deploy/charts/http-service
+        targetRevision: REVIEWED_PLATFORM_COMMIT
+        path: deploy/helm/charts/http-application
         helm:
           # Keep the Service, pod labels and ingress selector aligned across clusters.
-          releaseName: http-service
-          valueFiles: [../../applications/http-service/values.yaml]
+          releaseName: hello-world
+          valueFiles: [../../../applications/hello-world/dev/values.yaml]
       syncPolicy:
         automated:
           selfHeal: true

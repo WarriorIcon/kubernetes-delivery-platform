@@ -1,0 +1,29 @@
+{{/* Each service gets its ingress rules before the workload is enabled. */}}
+{{- include "app-of-apps.validate" . }}
+{{- range $index, $name := prepend (default list .Values.additional) .Values.primary }}
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: {{ if $index }}net-{{ $name }}{{ else }}network-policy{{ end }}
+  namespace: argocd
+  labels:
+    app.kubernetes.io/managed-by: kdp-bootstrap
+spec:
+  project: platform-network
+  source:
+    repoURL: {{ $.Values.repository | quote }}
+    targetRevision: {{ $.Values.revision | quote }}
+    path: deploy/kubernetes-baseline/network-policies/overlays/{{ $name }}
+    {{- if $index }}
+    # Keep policy names distinct when services share app-dev.
+    kustomize:
+      namePrefix: {{ printf "%s-" $name | quote }}
+    {{- end }}
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: app-dev
+  syncPolicy:
+    automated: {selfHeal: true, prune: false}
+    syncOptions: [FailOnSharedResource=true, CreateNamespace=false]
+{{- end }}

@@ -4,7 +4,7 @@ SHELL := /bin/bash
 ifneq ($(filter dev-down dev-status deploy promote rollback argo-install,$(MAKECMDGOALS)),)
 WORKLOAD ?=
 else
-WORKLOAD ?= http-service
+WORKLOAD ?= hello-world
 endif
 GITOPS_REPO ?= https://github.com/WarriorIcon/kubernetes-delivery-platform.git
 PYTHON ?= python3
@@ -74,9 +74,9 @@ pre-push:
 .PHONY: help check preview compare release-ready deploy promote rollback
 help:
 	@printf '%s\n' \
-	  'Local inspection (default WORKLOAD=http-service)' \
-	  '  make preview             Render the HTTP resources and network policy' \
-	  '  make tree                Show the actual Argo CD children for this selection' \
+	  'Local inspection (default WORKLOAD=hello-world)' \
+	  '  make preview             Render the selected service and its network policy' \
+	  '  make tree                Show the Argo CD children for the selected services' \
 	  '  make compare             Show the rendered change from A to B' \
 	  '  make preview-bootstrap   Plan project creation with mock providers' \
 	  '  make check               Run tests and validate all Terraform roots' \
@@ -90,7 +90,7 @@ help:
 	  '  make promote             Move the prepared workload to release B' \
 	  '  make rollback            Restore A on the primary service (fixed releases)' \
 	  '  make dev-down            Retire the workload, storage, namespaces and cluster' \
-	  '  Run both examples with make dev-up WORKLOAD=url-shortener EXTRA_APPS=http-service.' \
+	  '  Run both examples with make dev-up WORKLOAD=url-shortener EXTRA_APPS=hello-world.' \
 	  '' \
 	  'Individual steps for inspection and recovery' \
 	  '  make dev-plan            Save a Terraform plan (LAYER=cluster or foundation)' \
@@ -109,9 +109,9 @@ preview tree:
 compare:
 	@set -euo pipefail; \
 	  $(MAKE) --no-print-directory preview >/dev/null; \
-	  dir="deploy/applications/$$WORKLOAD"; \
+	  dir="deploy/applications/$$WORKLOAD/dev"; \
 	  [[ $$TRACK_DEV == false && -f $$dir/release-b.yaml ]] || { echo 'A/B comparison requires a fixed release with a candidate.' >&2; exit 1; }; \
-	  args=("$$WORKLOAD" deploy/charts/http-service -n app-dev -f "$$dir/values.yaml"); \
+	  args=("$$WORKLOAD" deploy/helm/charts/http-application -n app-dev -f "$$dir/values.yaml"); \
 	  tmp=$$(mktemp -d); trap 'rm -f -- "$$tmp/a" "$$tmp/b"; rmdir "$$tmp"' EXIT; \
 	  helm template "$${args[@]}" >"$$tmp/a"; \
 	  helm template "$${args[@]}" -f "$$dir/release-b.yaml" >"$$tmp/b"; \

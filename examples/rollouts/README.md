@@ -1,15 +1,23 @@
-# Preview canary and blue-green updates
+# Choose a rollout strategy
 
-Run these commands locally from the repository root. For Helm 4, use kubectl with Kustomize 5.8.1 or newer. Check with `kubectl version --client`. The dev cluster keeps its standard rolling Deployment.
+The dev installer uses a Kubernetes Deployment. The canary and blue-green examples are **local previews** for [Argo Rollouts](https://argo-rollouts.readthedocs.io/). Argo CD syncs configuration. The Rollouts controller manages traffic changes and approval pauses.
+
+| Strategy | Where to look | What happens on the next release |
+| --- | --- | --- |
+| Rolling update · dev default | [Deployment strategy](../../deploy/helm/charts/http-application/templates/deployment.yaml) | Start one extra pod. Wait for replacement capacity before retiring an old pod. |
+| Canary · preview | [Canary steps](canary/kustomization.yaml) | Target 50% of replicas on the new version, then pause for approval. Request percentages can differ from replica counts. |
+| Blue-green · preview | [Service switch](blue-green/kustomization.yaml) and [preview Service](blue-green/preview-service.yaml) | Test the new revision through `hello-world-preview`. On approval, switch `hello-world` to it. Budget for both versions. |
+
+The [base](base/kustomization.yaml) renders the [shared HTTP chart](../../deploy/helm/charts/http-application/), replaces the Deployment with a Rollout and retargets its HPA. Each overlay supplies one strategy. A live rollout requires the Argo Rollouts controller and CRDs, a dedicated `rollout-demo` namespace, a `runtime` service account, network policies and a metrics API for autoscaling. The dev installer and teardown do not manage that namespace.
+
+<details>
+<summary>Render the examples locally</summary>
+
+Use Helm 4 and kubectl with Kustomize 5.8.1 or newer. From the repository root, inspect `spec.strategy` in each result.
 
 ```bash
 kubectl kustomize --enable-helm examples/rollouts/canary
 kubectl kustomize --enable-helm examples/rollouts/blue-green
 ```
 
-The [base](base/kustomization.yaml) renders the [HTTP chart](../../deploy/charts/http-service/), changes the Deployment to a Rollout and points the HPA at it. Look at `spec.strategy` to see what would happen on the **next** image change after the first healthy revision.
-
-- [Canary](https://argo-rollouts.readthedocs.io/en/stable/features/canary/) targets half the replicas on the candidate and pauses for approval. With two replicas, one would serve each revision. Actual request shares can vary.
-- [Blue-green](https://argo-rollouts.readthedocs.io/en/stable/features/bluegreen/) keeps `http-service` on the active revision. Test the candidate through `http-service-preview` before promoting it. Allow capacity for both versions.
-
-These are rendering examples. A live deployment needs a separately installed Argo Rollouts controller and CRDs, an isolated `rollout-demo` namespace, a `runtime` service account, network policies and a metrics API for autoscaling. Choose one strategy per service. The dev installer and teardown do not manage this namespace.
+</details>

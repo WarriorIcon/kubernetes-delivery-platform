@@ -1,5 +1,6 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
+# Select the API and its probe in the shared rule, then add the database rules.
 resources:
   - ../../base
   - postgres.yaml

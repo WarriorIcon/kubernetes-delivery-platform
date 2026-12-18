@@ -2,6 +2,7 @@ apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
   - ../../base
+# Keep the base http-client rule and select only Hello World pods.
 patches:
   - target:
       kind: NetworkPolicy
@@ -9,4 +10,4 @@ patches:
     patch: |-
       - op: replace
         path: /spec/podSelector/matchLabels
-        value: {app.kubernetes.io/name: http-service}
+        value: {app.kubernetes.io/name: hello-world}

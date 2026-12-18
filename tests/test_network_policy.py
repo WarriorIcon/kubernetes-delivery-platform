@@ -10,16 +10,16 @@ import yaml
 
 DEPLOY = Path(__file__).resolve().parents[1] / "deploy"
 OVERLAYS = DEPLOY / "kubernetes-baseline/network-policies/overlays"
-APPLICATIONS = sorted(path.parent for path in (DEPLOY / "applications").glob("*/values.yaml"))
+APPLICATIONS = sorted(app for app in (DEPLOY / "applications").iterdir() if (app / "dev").is_dir())
 APP = "app.kubernetes.io/name"
 API, DB = "app-dev", "data-dev"
 
 
 def routes(app):
     """Policy name → source namespace and pod, destination namespace and pod, TCP port."""
-    client = "probe" if (app / "probe").is_dir() else "http-client"
+    client = "probe" if (app / "dev/probe").is_dir() else "http-client"
     expected = {"client-to-http": (API, client, API, app.name, "http")}
-    if (app / "migrate.yaml").exists():
+    if (app / "dev/migrate.yaml").exists():
         expected["api-to-database"] = (API, app.name, DB, "postgres", 5432)
         expected["migrate-to-database"] = (DB, "migrate", DB, "postgres", 5432)
     return expected
@@ -35,7 +35,7 @@ class NetworkPolicyTests(unittest.TestCase):
         self.assertTrue(APPLICATIONS)
         for app in APPLICATIONS:
             overlay = OVERLAYS / app.name
-            self.assertEqual((overlay / "postgres.yaml").exists(), (app / "migrate.yaml").exists(), app.name)
+            self.assertEqual((overlay / "postgres.yaml").exists(), (app / "dev/migrate.yaml").exists(), app.name)
             policies = kustomize(overlay)
             expected = routes(app)
             self.assertCountEqual([p["metadata"]["name"] for p in policies], expected.keys(), app.name)
@@ -78,23 +78,23 @@ class NetworkPolicyTests(unittest.TestCase):
         self.assertFalse(client["spec"]["automountServiceAccountToken"])
         self.assertEqual(client["spec"]["activeDeadlineSeconds"], 300)
 
-    @unittest.skipUnless(shutil.which("helm"), "Helm is required to render the HTTP service")
+    @unittest.skipUnless(shutil.which("helm"), "Helm is required to render the HTTP application")
     def test_allowed_peers_and_ports_match_every_release(self):
-        chart = DEPLOY / "charts/http-service"
+        chart = DEPLOY / "helm/charts/http-application"
         for app in APPLICATIONS:
-            if (app / "probe").is_dir():
-                peers = kustomize(app / "probe")
+            if (app / "dev/probe").is_dir():
+                peers = kustomize(app / "dev/probe")
             else:
                 peers = [yaml.safe_load((DEPLOY / "checks/http-client.yaml").read_text())]
-            if (app / "migrate.yaml").exists():
+            if (app / "dev/migrate.yaml").exists():
                 peers.extend(yaml.safe_load_all((DEPLOY / "database/postgres.yaml").read_text()))
-                peers.append(yaml.safe_load((app / "migrate.yaml").read_text()))
+                peers.append(yaml.safe_load((app / "dev/migrate.yaml").read_text()))
             command = ["helm", "template", app.name, str(chart), "--namespace", API]
-            # Each candidate inherits the base values before applying its overrides.
-            for values in (app / "values.yaml", app / "release-b.yaml"):
-                if not values.exists():
+            # Release B and image tracking are independent overrides of the pinned dev values.
+            command.extend(["--values", str(app / "dev/values.yaml")])
+            for override in (None, app / "dev/release-b.yaml", app / "dev/image.yaml"):
+                if override and not override.exists():
                     continue
-                with self.subTest(workload=app.name, values=values.name):
-                    command.extend(["--values", str(values)])
-                    rendered = subprocess.check_output(command)
+                with self.subTest(workload=app.name, override=override):
+                    rendered = subprocess.check_output(command + (["--values", str(override)] if override else []))
                     self.check_pods(app, peers + list(yaml.safe_load_all(rendered)))

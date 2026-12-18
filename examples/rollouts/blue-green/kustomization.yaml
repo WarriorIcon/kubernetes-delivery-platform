@@ -3,6 +3,7 @@ kind: Kustomization
 resources:
   - ../base
   - preview-service.yaml
+# Keep the active Service on the old revision until the preview is approved.
 patches:
   - target:
       kind: Rollout
@@ -11,6 +12,6 @@ patches:
         path: /spec/strategy
         value:
           blueGreen:
-            activeService: http-service
-            previewService: http-service-preview
+            activeService: hello-world
+            previewService: hello-world-preview
             autoPromotionEnabled: false

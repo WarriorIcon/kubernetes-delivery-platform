@@ -1,0 +1,29 @@
+{{/* One Application per fixed service. The optional image tracker manages its own Application. */}}
+{{- range $name := include "app-of-apps.fixedServices" . | fromJsonArray }}
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: {{ $name | quote }}
+  namespace: argocd
+  labels:
+    app.kubernetes.io/managed-by: kdp-bootstrap
+spec:
+  project: delivery
+  source:
+    repoURL: {{ $.Values.repository | quote }}
+    targetRevision: {{ $.Values.revision | quote }}
+    path: deploy/helm/charts/http-application
+    helm:
+      valueFiles:
+        - ../../../applications/{{ $name }}/dev/values.yaml
+        {{- if and (eq $name $.Values.primary) (eq $.Values.phase "b") }}
+        - ../../../applications/{{ $name }}/dev/release-b.yaml
+        {{- end }}
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: app-dev
+  syncPolicy:
+    automated: {selfHeal: true, prune: false}
+    syncOptions: [FailOnSharedResource=true, CreateNamespace=false]
+{{- end }}

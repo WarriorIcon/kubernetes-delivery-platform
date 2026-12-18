@@ -10,9 +10,9 @@ import yaml
 
 
 ROOT = Path(__file__).resolve().parents[1]
-CHART = ROOT / "deploy/charts/http-service"
-NAME = "http-service"
-EXAMPLE = ROOT / "deploy/applications" / NAME
+CHART = ROOT / "deploy/helm/charts/http-application"
+NAME = "hello-world"
+EXAMPLE = ROOT / "deploy/applications" / NAME / "dev"
 SELECTOR = {"app.kubernetes.io/name": NAME}
 
 
@@ -36,8 +36,8 @@ def render(*args, **kwargs):
     return {obj["kind"]: obj for obj in resources}
 
 
-@unittest.skipUnless(shutil.which("helm"), "Helm is required to render the HTTP service")
-class HTTPServiceTests(unittest.TestCase):
+@unittest.skipUnless(shutil.which("helm"), "Helm is required to render the HTTP application")
+class HTTPApplicationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.objects = render()
@@ -162,6 +162,11 @@ class HTTPServiceTests(unittest.TestCase):
                     self.assertNotEqual(result.returncode, 0)
                     # Helm versions report invalid map keys at different JSON paths.
                     self.assertIn("schema", result.stderr.lower())
+
+    def test_release_name_must_also_be_a_service_name(self):
+        for name in ("1orders", "orders.api"):
+            with self.subTest(name=name):
+                self.assertNotEqual(template(name=name).returncode, 0)
 
     def test_requests_must_fit_limits_and_metadata_requires_a_revision(self):
         for values in ({"resources": {"limits": {"cpu": "50m"}}},

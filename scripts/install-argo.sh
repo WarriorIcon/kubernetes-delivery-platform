@@ -18,7 +18,7 @@ chart="$tmp/argo-cd-$version.tgz"
 trap 'rm -f -- "$chart"; rmdir "$tmp"' EXIT
 helm pull "https://github.com/argoproj/argo-helm/releases/download/argo-cd-$version/argo-cd-$version.tgz" --destination "$tmp"
 echo "$digest  $chart" | sha256sum --check --status || { echo 'Argo CD chart checksum mismatch.' >&2; exit 1; }
-args=(argocd "$chart" --namespace argocd --values deploy/argocd/values-dev.yaml)
+args=(argocd "$chart" --namespace argocd --values deploy/argocd/bootstrap/argo-cd-values.yaml)
 # Follow dev only when the prepared release explicitly enables its generator.
 tracked=${TRACK_DEV:-false}
 if [[ $mode == --install ]]; then
@@ -50,14 +50,14 @@ kdev create -f "$argo/application-crd.yaml" \
   -f "$argo/applicationset-crd.yaml" -f "$argo/appproject-crd.yaml"
 kdev wait --for=condition=Established --timeout=90s \
   crd/{applications,applicationsets,appprojects}.argoproj.io
-kdev create -f deploy/argocd/access.yaml
-kdev create -f "$argo/network-access.yaml"
-if [[ $storage == postgres ]]; then kdev create -f deploy/argocd/network-db-access.yaml; fi
-kdev create -f deploy/argocd/root-access.yaml
+kdev create -f deploy/argocd/rbac/app-dev-workloads.yaml
+kdev create -f "$argo/app-dev-network.yaml"
+if [[ $storage == postgres ]]; then kdev create -f deploy/argocd/rbac/data-dev-network.yaml; fi
+kdev create -f deploy/argocd/rbac/argocd-cache.yaml
 kdev create -f "$argo/cluster.yaml"
 helm install "${args[@]}" --wait --timeout 12m \
   --kubeconfig "$KUBECONFIG" --kube-context "$ctx" --kube-apiserver "$server"
-kdev create -f "$argo/project.yaml" -f "$argo/network-project.yaml" -f "$argo/root-project.yaml"
+kdev create -f "$argo/delivery.yaml" -f "$argo/platform-network.yaml" -f "$argo/platform-root.yaml"
 check_baseline
 kdev create -f "$argo/root.yaml"
 wait_network

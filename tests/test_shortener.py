@@ -13,11 +13,11 @@ from unittest.mock import call, patch
 import yaml
 
 DEPLOY = Path(__file__).resolve().parents[1] / "deploy"
-EXAMPLE = DEPLOY / "applications/url-shortener"
+EXAMPLE = DEPLOY / "applications/url-shortener/dev"
 if not EXAMPLE.is_dir():
     raise unittest.SkipTest("Optional shortener example excluded")
 
-client = import_module("deploy.applications.url-shortener.probe.client")
+client = import_module("deploy.applications.url-shortener.dev.probe.client")
 PATH = "/r/aB0123-_cDeF"
 API_TARGET = {"apiVersion": "apps/v1", "kind": "Deployment", "name": "url-shortener"}
 
@@ -27,14 +27,14 @@ class ShortenerTests(unittest.TestCase):
     def setUpClass(cls):
         client_yaml = subprocess.check_output(["kubectl", "kustomize", str(EXAMPLE / "probe")])
         cls.probe = list(yaml.safe_load_all(client_yaml))
-        chart = DEPLOY / "charts/http-service"
+        chart = DEPLOY / "helm/charts/http-application"
         args = ["helm", "template", "url-shortener", str(chart), "-n", "app-dev", "-f", str(EXAMPLE / "values.yaml")]
         cls.releases = {
             "a": list(yaml.safe_load_all(subprocess.check_output(args))),
             "b": list(yaml.safe_load_all(subprocess.check_output(args + ["-f", str(EXAMPLE / "release-b.yaml")]))),
         }
 
-    def test_only_the_http_service_is_reconciled(self):
+    def test_only_the_http_application_is_reconciled(self):
         for release in self.releases.values():
             self.assertCountEqual([obj["kind"] for obj in release], ["Deployment", "Service", "HorizontalPodAutoscaler"])
             for obj in release:

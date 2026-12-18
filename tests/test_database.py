@@ -18,9 +18,9 @@ from scripts import database as db
 
 IMAGE = "registry.example.com/team/orders@sha256:" + "a" * 64
 LOCK = {"workload": "orders", "image": IMAGE, "revision": "f" * 40, "postgres": True}
-MIGRATION = "deploy/applications/orders/migrate.yaml"
-VALUES = "deploy/applications/orders/values.yaml"
-EXAMPLE = db.ROOT / "deploy/applications/url-shortener/migrate.yaml"
+MIGRATION = "deploy/applications/orders/dev/migrate.yaml"
+VALUES = "deploy/applications/orders/dev/values.yaml"
+EXAMPLE = db.ROOT / "deploy/applications/url-shortener/dev/migrate.yaml"
 
 
 class Cluster:

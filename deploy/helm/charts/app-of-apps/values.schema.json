@@ -1,0 +1,45 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["repository", "revision", "primary", "phase"],
+  "properties": {
+    "repository": {
+      "description": "Public GitHub repository for the pinned platform configuration",
+      "type": "string",
+      "pattern": "^https://github[.]com/[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}[.]git$"
+    },
+    "revision": {
+      "description": "Full Git commit SHA for both charts and network overlays",
+      "type": "string",
+      "pattern": "^[a-f0-9]{40}$"
+    },
+    "primary": { "$ref": "#/definitions/service" },
+    "additional": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "$ref": "#/definitions/service" }
+    },
+    "phase": {
+      "description": "Install network policies first, then select A or B for the primary service",
+      "enum": ["network", "a", "b"]
+    },
+    "imageRepository": {
+      "description": "Optional fixed repository for the dev image generator",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9./_-]+$"
+    }
+  },
+  "definitions": {
+    "service": {
+      "type": "string",
+      "pattern": "^[a-z]([-a-z0-9]{0,51}[a-z0-9])?$",
+      "not": {
+        "anyOf": [
+          { "pattern": "^net-" },
+          { "enum": ["dev-image", "network-policy", "kdp-root", "probe", "http-client", "kubernetes"] }
+        ]
+      }
+    }
+  }
+}

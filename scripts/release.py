@@ -8,6 +8,7 @@ import math
 import json
 import os
 from pathlib import Path
+from string import Template
 import re
 import stat
 import sys
@@ -29,7 +30,9 @@ REPO = re.compile(r"https://github\.com/([A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-
 DIGEST = r"sha256:[a-f0-9]{64}"
 NAME = re.compile(r"[a-z](?:[a-z0-9-]{0,51}[a-z0-9])?")
 IMAGE = re.compile(rf"([a-z0-9.-]+(?::[0-9]+)?/[a-z0-9._/-]+)@({DIGEST})")
-CHART = "deploy/charts/http-service"
+CHART = "deploy/helm/charts/http-application"
+ROOT_CHART = "deploy/helm/charts/app-of-apps"
+ROOT_TEMPLATE = "deploy/argocd/bootstrap/root-application.yaml.in"
 OVERLAYS = "deploy/kubernetes-baseline/network-policies/overlays"
 MANIFESTS = ("application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json")
 INDEXES = ("application/vnd.oci.image.index.v1+json", "application/vnd.docker.distribution.manifest.list.v2+json")
@@ -114,7 +117,7 @@ def app_dir(workload):
     if (not isinstance(workload, str) or not NAME.fullmatch(workload)
             or workload.startswith("net-") or workload in {"dev-image", "kdp-root", "network-policy", "probe", "http-client", "kubernetes"}):
         raise SystemExit("Use an application DNS label starting with a letter, up to 53 characters.")
-    return f"deploy/applications/{workload}"
+    return f"deploy/applications/{workload}/dev"
 
 
 def _binding(root, repo, workload, extras=(), track=False):
@@ -131,7 +134,7 @@ def _binding(root, repo, workload, extras=(), track=False):
         values = yaml.safe_load(_read(app / "values.yaml"))
         candidate = app / "release-b.yaml"
         if track:
-            selected = yaml.safe_load(_read(app / "dev-image.yaml"))
+            selected = yaml.safe_load(_read(app / "image.yaml"))
             if (set(selected) != {"image"} or not IMAGE.fullmatch(selected["image"])
                     or selected["image"].split("@")[0] != values["image"].split("@")[0]):
                 raise ValueError
@@ -173,16 +176,20 @@ def sources(root, data):
     """Enumerate only release inputs, never arbitrary working-directory paths."""
     workload = data["workload"]
     directory = app_dir(workload)
-    paths = [f"{directory}/values.yaml", "deploy/argocd/root/Chart.yaml",
-             "deploy/argocd/root/templates/applications.yaml", "deploy/argocd/root/templates/_service.tpl"]
+    paths = [f"{directory}/values.yaml", ROOT_TEMPLATE]
+    paths += [f"{ROOT_CHART}/{f}" for f in (
+        "Chart.yaml", "values.schema.json", "templates/_helpers.tpl",
+        "templates/network-application.yaml", "templates/service-application.yaml",
+        "templates/dev-image-applicationset.yaml",
+    )]
     for name in data.get("additional", {}):
         paths += [f"{app_dir(name)}/values.yaml", f"{OVERLAYS}/{name}/kustomization.yaml"]
     if "tracked" in data:
-        paths.append(f"{directory}/dev-image.yaml")
+        paths.append(f"{directory}/image.yaml")
     if data["candidate"]:
         paths.append(f"{directory}/release-b.yaml")
     paths += [f"{CHART}/{f}" for f in ("Chart.yaml", "values.yaml", "values.schema.json",
-              "templates/deployment.yaml", "templates/service.yaml", "templates/hpa.yaml")]
+              "templates/_helpers.tpl", "templates/deployment.yaml", "templates/service.yaml", "templates/hpa.yaml")]
     paths += ["deploy/kubernetes-baseline/network-policies/base/kustomization.yaml", "deploy/kubernetes-baseline/network-policies/base/client-to-http.yaml",
               f"{OVERLAYS}/{workload}/kustomization.yaml"]
     if data["postgres"]:
@@ -208,7 +215,7 @@ def load(root: Path, *, recovery=False):
         raise SystemExit("Missing or invalid private release.json. Check the reviewed revision and run make release-ready.") from None
 
 
-def prepare(root: Path, repo: str, workload="http-service", extras=(), track=False):
+def prepare(root: Path, repo: str, workload="hello-world", extras=(), track=False):
     """Check anonymous access before exclusively creating the private release lock."""
     data = _binding(root, repo, workload, extras, track)
     path = _runtime(root) / "release.json"
@@ -279,21 +286,27 @@ def guarded_patch(app, expected, path, value):
     ]
 
 
-def root_source(lock, phase):
-    """Helm owns the child manifests. The operator supplies only reviewed inputs."""
+def root_application(lock, phase):
+    """Render the bootstrap input from the verified repository and checked-out Git commit."""
     if phase not in ("network", "a", "b") or (phase == "b" and not lock["candidate"]):
         raise SystemExit("The selected phase is unavailable in this release.")
     values = {"primary": lock["workload"], "phase": phase, "repository": lock["repo"],
               "revision": lock["revision"], "additional": services(lock)[1:]}
     if "tracked" in lock:
         values["imageRepository"] = lock["image"].split("@")[0]
-    return {"repoURL": lock["repo"], "targetRevision": lock["revision"],
-            "path": "deploy/argocd/root", "helm": {"valuesObject": values}}
+    template = Template(_read(Path(__file__).resolve().parents[1] / ROOT_TEMPLATE).decode())
+    parent = yaml.safe_load(template.substitute(GITOPS_REPO=lock["repo"], GIT_COMMIT=lock["revision"]))
+    parent["spec"]["source"]["helm"] = {"valuesObject": values}
+    return parent
+
+
+def root_source(lock, phase):
+    return root_application(lock, phase)["spec"]["source"]
 
 
 @lru_cache(maxsize=8)
 def _render(values):
-    chart = Path(__file__).resolve().parents[1] / "deploy/argocd/root"
+    chart = Path(__file__).resolve().parents[1] / ROOT_CHART
     result = subprocess.run(["helm", "template", "kdp-root", str(chart), "-n", "argocd", "-f", "-"],
                             input=values, text=True, stdout=subprocess.PIPE, check=True)
     return list(yaml.safe_load_all(result.stdout))
@@ -366,7 +379,7 @@ def stage_argo(root, lock, *, check=False):
     cache = _runtime(root) / "argo-install"
     if cache.is_symlink():
         raise SystemExit("Refusing a linked Argo CD directory.")
-    pins = yaml.safe_load(_read(source / "upstream.yaml"))
+    pins = yaml.safe_load(_read(source / "bootstrap/upstream.yaml"))
     files = {}
     for name, checksum in pins["sha256"].items():
         path = cache / Path(name).name
@@ -378,29 +391,27 @@ def stage_argo(root, lock, *, check=False):
             raise SystemExit(f"Argo CD checksum failed for {name}.")
         files[path.name] = body
 
-    initial = root_source(lock, "network")
-    parent = yaml.safe_load(_read(source / "root-application.yaml"))
-    parent["spec"]["source"] = initial
-    cluster = yaml.safe_load(_read(source / "cluster.yaml"))
+    parent = root_application(lock, "network")
+    cluster = yaml.safe_load(_read(source / "bootstrap/cluster.yaml"))
     objects = {"cluster.yaml": cluster, "root.yaml": parent}
     for child in children(root_source(lock, "a")):
         name = child["metadata"]["name"]
         objects[f"child-{name}.yaml"] = child
     # Limit updates to the exact ingress names rendered by these overlays.
-    access = list(yaml.safe_load_all(_read(source / "network-access.yaml")))
+    access = list(yaml.safe_load_all(_read(source / "rbac/app-dev-network.yaml")))
     role = next(o for o in access if o["kind"] == "Role" and o["metadata"]["name"] == "network-policy-reconciler")
     rule, = (r for r in role["rules"] if "resourceNames" in r)
     rule["resourceNames"].extend(name + "-client-to-http" for name in services(lock)[1:])
-    files["network-access.yaml"] = yaml.safe_dump_all(access, sort_keys=False).encode()
-    for name in ("root-project.yaml", "network-project.yaml", "project.yaml"):
-        obj = yaml.safe_load(_read(source / name))
+    files["app-dev-network.yaml"] = yaml.safe_dump_all(access, sort_keys=False).encode()
+    for name in ("platform-root.yaml", "platform-network.yaml", "delivery.yaml"):
+        obj = yaml.safe_load(_read(source / "projects" / name))
         obj["spec"]["sourceRepos"] = [lock["repo"]]
         objects[name] = obj
     if "tracked" in lock:
-        objects["root-project.yaml"]["spec"]["namespaceResourceWhitelist"].append(
+        objects["platform-root.yaml"]["spec"]["namespaceResourceWhitelist"].append(
             {"group": "argoproj.io", "kind": "ApplicationSet"})
     if lock["postgres"]:
-        objects["network-project.yaml"]["spec"]["destinations"].append(
+        objects["platform-network.yaml"]["spec"]["destinations"].append(
             {"server": "https://kubernetes.default.svc", "namespace": "data-dev"}
         )
         cluster["stringData"]["namespaces"] += ",data-dev"
@@ -443,10 +454,10 @@ def preview(root, lock):
     capacity = [int(quota["pods"]), 1000 * int(quota["requests.cpu"]), 1024 * int(quota["requests.memory"][:-2])]
     totals = [0, 0, 0]
     for name in services(lock):
-        directory = base / "applications" / name
+        directory = root.parent / app_dir(name)
         cmd = ["helm", "template", name, CHART, "-n", "app-dev", "-f", str(directory / "values.yaml")]
         if name == lock["workload"] and "tracked" in lock:
-            cmd.extend(["-f", str(directory / "dev-image.yaml")])
+            cmd.extend(["-f", str(directory / "image.yaml")])
         peak = [0, 0, 0]
         for phase in ("a", "b"):
             if phase == "b":
@@ -487,7 +498,7 @@ def preview(root, lock):
 if __name__ == "__main__":
     os.umask(0o077)
     root = Path(__file__).resolve().parents[1] / "infra"
-    workload = os.environ.get("WORKLOAD", "http-service")
+    workload = os.environ.get("WORKLOAD", "hello-world")
     extras = os.environ["EXTRA_APPS"].split(",") if os.getenv("EXTRA_APPS") else ()
     track = os.getenv("TRACK_DEV", "false")
     repo = os.environ.get("GITOPS_REPO", DEFAULT_REPO)

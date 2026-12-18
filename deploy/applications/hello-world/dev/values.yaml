@@ -1,4 +1,5 @@
-# Public HTTP example. Keep the Service on port 8080 regardless of the container port.
+# Release A. The shared http-application chart supplies CPU and memory defaults.
+# Override resources here for this service. Release B replaces only the image.
 image: us-docker.pkg.dev/google-samples/containers/gke/hello-app@sha256:649188051906c9df7f87fb2ef04a21acbdb009c0877fa67b3132b83230411f6e
 runAsUser: 10001
 containerPort: 8080

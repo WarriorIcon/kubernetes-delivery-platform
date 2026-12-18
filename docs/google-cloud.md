@@ -45,8 +45,8 @@ The command backs up the initial state privately, checks the new bucket and asks
 
 | Workload | Command |
 | --- | --- |
-| Stateless HTTP starter | `make dev-up` |
-| Both examples on one cluster | `make dev-up WORKLOAD=url-shortener EXTRA_APPS=http-service` |
+| Hello World · stateless HTTP service | `make dev-up` |
+| Both examples on one cluster | `make dev-up WORKLOAD=url-shortener EXTRA_APPS=hello-world` |
 | Go API with disposable PostgreSQL and a 10 GiB disk | `make dev-up WORKLOAD=url-shortener` |
 | [Your own service](delivery.md#bring-your-own-service) from a published fork | `make dev-up WORKLOAD=orders GITOPS_REPO=https://github.com/OWNER/REPO.git` |
 

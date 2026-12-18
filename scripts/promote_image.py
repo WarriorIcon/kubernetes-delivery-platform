@@ -81,12 +81,12 @@ def merge_dev(branch, number, commit):
 
 def main():
     target, requested = os.environ["TARGET"], os.environ["DIGEST"]
-    dev = IMAGES / "dev-image.yaml"
+    dev = IMAGES / "dev" / "image.yaml"
     if target == "production":
         if (not re.fullmatch(DIGEST, requested)
                 or dev.read_text() != f"image: {IMAGE}@{requested}\n"):
             raise SystemExit("Production requires the exact digest currently selected in dev.")
-        path = IMAGES / "prod-image.yaml"
+        path = IMAGES / "prod" / "image.yaml"
     elif target == "dev" and not requested:
         path = dev
     else:

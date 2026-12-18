@@ -35,7 +35,10 @@ class ImagePromotion(unittest.TestCase):
         stack.enter_context(patch.object(promotion.time, "sleep"))
         self.original_api = promotion.api
         self.api = stack.enter_context(patch.object(promotion, "api"))
-        self.dev = self.folder / "dev-image.yaml"
+        self.dev = self.folder / "dev/image.yaml"
+        self.prod = self.folder / "prod/image.yaml"
+        self.dev.parent.mkdir()
+        self.prod.parent.mkdir()
         self.dev.write_text(LINE.replace("a" * 64, "b" * 64))
 
     def proposal(self, parent="base"):
@@ -51,7 +54,7 @@ class ImagePromotion(unittest.TestCase):
         promotion.main()
         calls = self.api.call_args_list
         self.assertIn("/runs/17/attempts/2/jobs", calls[1].args[0])
-        self.assertTrue(calls[6].args[0].endswith("/dev-image.yaml"))
+        self.assertEqual(calls[6].args, (f"{promotion.DEST}/contents/{self.dev}", "PUT"))
         self.assertEqual(b64decode(calls[6].kwargs["content"]).decode(), LINE)
         self.api.assert_called_with(f"{promotion.DEST}/pulls/4/merge", "PUT", sha="candidate", merge_method="squash")
 
@@ -71,10 +74,12 @@ class ImagePromotion(unittest.TestCase):
             promotion.main()
         self.api.assert_not_called()
         self.dev.write_text(LINE)
-        (self.folder / "prod-image.yaml").write_text("old")
+        self.prod.write_text("old")
         self.api.side_effect = self.proposal()
         promotion.main()
-        self.assertTrue(self.api.call_args_list[6].args[0].endswith("/prod-image.yaml"))
+        change = self.api.call_args_list[6]
+        self.assertEqual(change.args, (f"{promotion.DEST}/contents/{self.prod}", "PUT"))
+        self.assertEqual(b64decode(change.kwargs["content"]).decode(), self.dev.read_text())
         self.assertTrue(self.api.call_args.args[0].endswith("/pulls"))
 
     def test_rejected_or_reverted_candidate_is_not_reopened(self):
@@ -132,5 +137,5 @@ class ImagePromotion(unittest.TestCase):
     @unittest.skipUnless(Path("deploy/applications/url-shortener").is_dir(), "Optional shortener example excluded")
     def test_example_pins(self):
         for env in ["dev", "prod"]:
-            text = Path(f"deploy/applications/url-shortener/{env}-image.yaml").read_text()
+            text = Path(f"deploy/applications/url-shortener/{env}/image.yaml").read_text()
             self.assertRegex(text, rf"^image: ghcr\.io/warrioricon/go-url-shortener@{promotion.DIGEST}\n\Z")
