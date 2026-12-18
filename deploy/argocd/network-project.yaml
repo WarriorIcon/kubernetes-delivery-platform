@@ -5,7 +5,7 @@ metadata:
   name: platform-network
   namespace: argocd
 spec:
-  description: Ingress rules for the selected workload
+  description: Ingress rules for the selected services
   sourceRepos:
     - https://github.com/WarriorIcon/kubernetes-delivery-platform.git
   destinations:

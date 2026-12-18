@@ -10,7 +10,7 @@ import yaml
 class NamespaceTests(unittest.TestCase):
     def test_namespace_boundaries(self):
         for namespace, pods, cpu, ram, storage, claims in (
-            ("app-dev", "8", "2", "4Gi", "0", "0"),
+            ("app-dev", "16", "2", "4Gi", "0", "0"),
             ("data-dev", "3", "1", "2Gi", "10Gi", "1"),
         ):
             base = Path(__file__).resolve().parents[1] / "deploy/kubernetes-baseline/namespaces" / namespace

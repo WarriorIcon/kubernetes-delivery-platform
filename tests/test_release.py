@@ -79,7 +79,7 @@ class ReleaseTests(unittest.TestCase):
     def synced_tree(self, phase):
         root = release.root_source(self.expected, phase)
         sources = {"kdp-root": root}
-        for child in root["helm"]["valuesObject"].values():
+        for child in release.children(root):
             sources[child["metadata"]["name"]] = child["spec"]["source"]
         return {
             name: {
@@ -155,6 +155,38 @@ class ReleaseTests(unittest.TestCase):
         self.network.reset_mock()
         self.assertEqual(release.load(self.root), self.expected)
         self.network.assert_not_called()
+
+    def test_recovery_needs_no_historical_image_or_deployment_authority(self):
+        with patch.object(release, "_verify_image", side_effect=AssertionError("registry unavailable")):
+            release.save(self.root, self.expected, recovery=True)
+            self.assertEqual(release.load(self.root, recovery=True), self.expected)
+            self.assertFalse(self.lock.exists())
+            with self.assertRaises(SystemExit):
+                release.load(self.root)
+            self.network.assert_not_called()
+            self.fixture(image=reference(b"other"))
+            with self.assertRaises(SystemExit):
+                release.save(self.root, self.expected, recovery=True)
+
+    def test_bare_recovery_allows_corrected_selection_without_rebinding_an_existing_release(self):
+        http = self.root.parent / "deploy/applications/http-service"
+        http.mkdir()
+        (http / "values.yaml").write_text(yaml.safe_dump({"image": self.image}))
+        wrong = release._binding(self.root, REPO, "http-service")
+        release.remember_bare_cluster(self.root, wrong)
+        self.assertEqual(release.load(self.root, recovery=True), wrong)
+        self.fixture(postgres=True)
+        release.remember_bare_cluster(self.root, self.expected)
+        self.assertEqual(release.load(self.root, recovery=True), self.expected)
+        self.assertFalse(self.lock.exists())
+        self.assertFalse((self.runtime / "recovery.json").exists())
+        self.network.assert_not_called()
+        release.remember_bare_cluster(self.root, wrong)
+        self.assertEqual(self.prepare(), self.expected)
+        with self.assertRaises(SystemExit):
+            release.remember_bare_cluster(self.root, wrong)
+        with self.assertRaises(SystemExit):
+            release.prepare(self.root, REPO, "http-service")
 
     def test_existing_release_cannot_be_rebound(self):
         self.prepare()
@@ -236,7 +268,7 @@ class ReleaseTests(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             release.stage_argo(self.root, lock)
         release.stage_argo(self.root, lock, check=True)
-        app = yaml.safe_load((cache / "application.yaml").read_text())
+        app = yaml.safe_load((cache / "child-orders.yaml").read_text())
         self.check_network(cache, ["app-dev"])
         self.assertEqual(app["metadata"]["name"], "orders")
         self.assertEqual(app["spec"]["source"], {
@@ -282,13 +314,13 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual({line.split()[1] for line in checks}, {
             "application-crd.yaml", "applicationset-crd.yaml", "appproject-crd.yaml",
             "project.yaml", "network-project.yaml", "root-project.yaml", "cluster.yaml",
-            "root.yaml", "network-application.yaml", "application.yaml",
+            "root.yaml", "network-access.yaml", "child-network-policy.yaml", "child-orders.yaml",
             "deploy.yaml", "promote.yaml", "rollback.yaml",
         })
         for check in checks:
             digest, name = check.split()
             self.assertEqual(sha256((cache / name).read_bytes()).hexdigest(), digest)
-        path = cache / "application.yaml"
+        path = cache / "child-orders.yaml"
         path.write_text("manual change")
         with self.assertRaisesRegex(SystemExit, "Unexpected changes"):
             release.stage_argo(self.root, self.expected)
@@ -318,7 +350,7 @@ class ReleaseTests(unittest.TestCase):
 
     def check_network(self, cache, namespaces):
         project = yaml.safe_load((cache / "network-project.yaml").read_text())
-        app = yaml.safe_load((cache / "network-application.yaml").read_text())
+        app = yaml.safe_load((cache / "child-network-policy.yaml").read_text())
         cluster = yaml.safe_load((cache / "cluster.yaml").read_text())
         self.assertEqual(cluster["stringData"]["namespaces"], ",".join(["argocd", *namespaces]))
         self.assertEqual(cluster["stringData"]["clusterResources"], "false")
@@ -353,7 +385,7 @@ class ReleaseTests(unittest.TestCase):
             release.stage_argo(self.root, lock)
         self.check_network(cache, ["app-dev", "data-dev"])
         project = yaml.safe_load((cache / "project.yaml").read_text())
-        app = yaml.safe_load((cache / "application.yaml").read_text())
+        app = yaml.safe_load((cache / "child-orders.yaml").read_text())
         self.assertEqual(app["metadata"]["labels"]["app.kubernetes.io/managed-by"], "kdp-bootstrap")
         spec = app["spec"]
         self.assertEqual(spec["source"], {
@@ -381,7 +413,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(parent["metadata"]["name"], "kdp-root")
         self.assertEqual(spec["destination"]["namespace"], "argocd")
         self.assertEqual(spec["project"], "platform-root")
-        network = spec["source"]["helm"]["valuesObject"]["network"]
+        network, = release.children(spec["source"])
         self.assertNotIn("workload", spec["source"]["helm"]["valuesObject"])
         for name, values in (("deploy.yaml", [VALUES]), ("promote.yaml", [VALUES, CANDIDATE]),
                              ("rollback.yaml", [VALUES])):
@@ -394,38 +426,9 @@ class ReleaseTests(unittest.TestCase):
             })
             self.assertEqual(ops[-1]["path"], "/spec/source")
             spec["source"] = ops[-1]["value"]
-            children = spec["source"]["helm"]["valuesObject"]
-            self.assertEqual(children["network"], network)
-            self.assertEqual(children["workload"]["spec"]["source"]["helm"]["valueFiles"], values)
-
-    def test_repin_moves_the_root_and_both_children_together(self):
-        self.argo_fixture()
-        with redirect_stdout(io.StringIO()):
-            release.stage_argo(self.root, self.expected)
-        previous = "2" * 40
-        diff = f"{APP}/values.yaml"
-        tree = f"100644 blob {REVISION}\t{diff}"
-        self.head.side_effect = [diff, tree]
-        ops = release.revision_patch(self.root, self.expected, previous)
-        self.assertEqual(ops[-1]["path"], "/spec/source")
-        for op, sha in ((ops[-2], previous), (ops[-1], REVISION)):
-            source = op["value"]
-            self.assertEqual(source["targetRevision"], sha)
-            self.assertEqual(source["path"], "deploy/argocd/root")
-            for child in source["helm"]["valuesObject"].values():
-                self.assertEqual(child["spec"]["source"]["targetRevision"], sha)
-        for unsafe in ("", tree.replace("100644", "120000"), tree.replace("values.yaml", "release-b.yaml")):
-            self.head.side_effect = [diff, unsafe]
-            with self.assertRaises(SystemExit):
-                release.check_update(self.root, self.expected, previous)
-        self.head.side_effect = None
-        self.head.return_value = diff
-        with self.assertRaises(SystemExit):
-            release.revision_patch(self.root, dict(self.expected, postgres=True), previous)
-        for other in ("", "scripts/dev.py", "deploy/applications/other/values.yaml", "deploy/kubernetes-baseline/network-policies/base/extra.yaml"):
-            self.head.return_value = other
-            with self.assertRaises(SystemExit):
-                release.revision_patch(self.root, self.expected, previous)
+            policy, service = release.children(spec["source"])
+            self.assertEqual(policy, network)
+            self.assertEqual(service["spec"]["source"]["helm"]["valueFiles"], values)
 
     def test_malformed_inputs_stop_before_network(self):
         for repo in (REPO[:-4], REPO + "?token=marker", "https://github.com/../demo.git",
@@ -479,6 +482,33 @@ class ReleaseTests(unittest.TestCase):
                 self.assertFalse(self.lock.exists())
             else:
                 self.assertEqual(self.prepare()["image"], reference(body))
+
+    def test_multi_service_lock_rbac_and_dev_tracking(self):
+        lock = self.expected | {"tracked": self.image, "additional": {"catalog": self.image}}
+        paths = release.sources(self.root, lock)
+        for name in paths:
+            path = self.root.parent / name
+            if not path.exists():
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("image: " + self.image)
+        self.response.read.side_effect = [*((self.root.parent / n).read_bytes() for n in paths), TOKEN, self.body]
+        self.assertEqual(release.prepare(self.root, REPO, "orders", ["catalog"], True), lock)
+        self.assertEqual(release.load(self.root), lock)
+        cache = self.argo_fixture()
+        with redirect_stdout(io.StringIO()):
+            release.stage_argo(self.root, lock)
+        self.assertTrue((cache / "child-dev-image.yaml").exists())
+        self.assertFalse((cache / "promote.yaml").exists())
+        self.assertFalse((cache / "rollback.yaml").exists())
+        grants = yaml.safe_load_all((cache / "network-access.yaml").read_text())
+        self.assertEqual([rule["resourceNames"] for grant in grants for rule in grant.get("rules", [])
+                          if "resourceNames" in rule], [["client-to-http", "catalog-client-to-http"]])
+        project = yaml.safe_load((cache / "root-project.yaml").read_text())
+        self.assertEqual([o["kind"] for o in project["spec"]["namespaceResourceWhitelist"]],
+                         ["Application", "ApplicationSet"])
+        (self.root.parent / APP / "dev-image.yaml").write_text("image: ghcr.io/other/team@" + DESCRIPTOR["digest"])
+        with self.assertRaises(SystemExit):
+            release.load(self.root)
 
     def test_source_mismatch_registry_errors_and_digest_mismatch_leave_no_lock(self):
         for replies in ([b"mismatch"], [*self.sources, TOKEN, b'{}'], [*self.sources, b'{}'],

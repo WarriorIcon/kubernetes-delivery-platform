@@ -19,16 +19,26 @@ trap 'rm -f -- "$chart"; rmdir "$tmp"' EXIT
 helm pull "https://github.com/argoproj/argo-helm/releases/download/argo-cd-$version/argo-cd-$version.tgz" --destination "$tmp"
 echo "$digest  $chart" | sha256sum --check --status || { echo 'Argo CD chart checksum mismatch.' >&2; exit 1; }
 args=(argocd "$chart" --namespace argocd --values deploy/argocd/values-dev.yaml)
+# Follow dev only when the prepared release explicitly enables its generator.
+tracked=${TRACK_DEV:-false}
+if [[ $mode == --install ]]; then
+  source scripts/cluster.sh
+  [[ -f $dev/release.json ]] || { echo 'Run make release-ready with the original options before installing.' >&2; exit 1; }
+  tracked=false
+  if [[ -f $argo/child-dev-image.yaml ]]; then tracked=true; fi
+fi
+if [[ $tracked == true ]]; then
+  args+=(--set applicationSet.replicas=1 --set-string 'applicationSet.extraArgs[0]=--policy=create-update')
+fi
 if [[ $mode == --template ]]; then
   helm template "${args[@]}" --kube-version 1.36.0
   exit
 fi
-helm template "${args[@]}" --kube-version 1.36.0 | "${PYTHON:-python3}" tests/helm.py
+helm template "${args[@]}" --kube-version 1.36.0 | "${PYTHON:-python3}" tests/helm.py "$tracked"
 echo "Verified Argo CD chart $version and its namespace restrictions."
 [[ $mode == --install ]] || exit 0
 
 # Install on a clean baseline. The workload is a separate operator decision.
-source scripts/cluster.sh
 # Only the operator creates deny rules, quotas and observer Roles. No application runs yet.
 [[ -z ${WORKLOAD:-} || $workload == "$WORKLOAD" ]] || { echo 'WORKLOAD differs from the release lock.' >&2; exit 1; }
 python3 -m scripts.dev init platform
@@ -41,7 +51,7 @@ kdev create -f "$argo/application-crd.yaml" \
 kdev wait --for=condition=Established --timeout=90s \
   crd/{applications,applicationsets,appprojects}.argoproj.io
 kdev create -f deploy/argocd/access.yaml
-kdev create -f deploy/argocd/network-access.yaml
+kdev create -f "$argo/network-access.yaml"
 if [[ $storage == postgres ]]; then kdev create -f deploy/argocd/network-db-access.yaml; fi
 kdev create -f deploy/argocd/root-access.yaml
 kdev create -f "$argo/cluster.yaml"

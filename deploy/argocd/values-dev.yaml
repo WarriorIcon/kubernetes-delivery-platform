@@ -69,7 +69,7 @@ redisSecretInit:
     requests: {cpu: 50m, memory: 128Mi}
     limits: {cpu: 500m, memory: 256Mi}
 
-# The dev root owns two children. Enable the generator only for a separate fleet.
+# Only tracked releases need the Git file generator.
 applicationSet:
   replicas: 0
   resources:

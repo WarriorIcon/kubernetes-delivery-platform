@@ -4,7 +4,7 @@ metadata:
   name: delivery
   namespace: argocd
 spec:
-  description: One reviewed workload in the dev application namespace
+  description: Reviewed HTTP services in the dev application namespace
   # The operator substitutes the reviewed repository, including for public forks.
   sourceRepos:
     - https://github.com/WarriorIcon/kubernetes-delivery-platform.git

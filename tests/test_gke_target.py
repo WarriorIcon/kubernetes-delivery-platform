@@ -18,6 +18,14 @@ HOST = "gke-example.us-central1-b.gke.goog"
 SERVER = "https://" + HOST
 
 
+def state(host=HOST, location=ZONE):
+    cluster = {"address": "module.gke.google_container_cluster.this", "values": {
+        "name": NAME, "project": PROJECT, "location": location,
+        "control_plane_endpoints_config": [{"dns_endpoint_config": [{"endpoint": host}]}],
+    }}
+    return json.dumps({"values": {"root_module": {"child_modules": [{"resources": [cluster]}]}}})
+
+
 class GkeTargetTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -40,12 +48,13 @@ class GkeTargetTests(unittest.TestCase):
         self.addCleanup(patcher.stop)
 
     def verify(self, host=HOST):
-        self.read.side_effect = [json.dumps(self.config), host + "\n"]
-        return verify_target(self.path, PROJECT, ZONE, NAME)
+        self.read.side_effect = [json.dumps(self.config), host + "\n", state()]
+        return verify_target(self.path, PROJECT, ZONE, NAME, "cluster")
 
     def test_use_named_context_and_query_the_exact_cluster(self):
         self.assertEqual(self.verify(), SERVER)
-        first, second = self.read.call_args_list
+        first, second, third = self.read.call_args_list
+        self.assertEqual(third.args[0], ["terraform", "-chdir=cluster", "show", "-json"])
         self.assertEqual(first.args[0], [
             "kubectl", "config", "view", f"--kubeconfig={self.path}", "-o", "json",
         ])
@@ -64,12 +73,18 @@ class GkeTargetTests(unittest.TestCase):
         self.config["contexts"][1]["name"] = f"gke_{PROJECT}_us-central1_{NAME}"
         host = "gke-example.us-central1.gke.goog"
         self.config["clusters"][1]["cluster"]["server"] = "https://" + host
-        self.read.side_effect = [json.dumps(self.config), host]
-        self.assertEqual(verify_target(self.path, PROJECT, "us-central1", NAME), "https://" + host)
-        self.assertIn("--location=us-central1", self.read.call_args.args[0])
+        self.read.side_effect = [json.dumps(self.config), host, state(host, "us-central1")]
+        self.assertEqual(verify_target(self.path, PROJECT, "us-central1", NAME, "cluster"), "https://" + host)
+        self.assertIn("--location=us-central1", self.read.call_args_list[1].args[0])
         for invalid in ("us-central1/a", "", "us-central1--a", "us-central1-a-"):
             with self.assertRaises(SystemExit):
-                verify_target(self.path, PROJECT, invalid, NAME)
+                verify_target(self.path, PROJECT, invalid, NAME, "cluster")
+
+    def test_reject_replacement_even_when_kubeconfig_and_cloud_agree(self):
+        for saved in (state("old-cluster.gke.goog"), state(location="us-west1"), "{}", "private"):
+            self.read.side_effect = [json.dumps(self.config), HOST, saved]
+            with self.assertRaisesRegex(SystemExit, "Terraform state"):
+                verify_target(self.path, PROJECT, ZONE, NAME, "cluster")
 
     def test_reject_remapped_context_even_when_its_name_matches(self):
         self.config["contexts"][1]["context"]["cluster"] = "unrelated"
@@ -108,7 +123,7 @@ class GkeTargetTests(unittest.TestCase):
     def test_stop_before_commands_for_wrong_cluster_or_missing_file(self):
         for path, name in ((self.path, "other"), (self.path.with_name("missing"), NAME)):
             with self.subTest(name=name), self.assertRaises(SystemExit):
-                verify_target(path, PROJECT, ZONE, name)
+                verify_target(path, PROJECT, ZONE, name, "cluster")
         self.read.assert_not_called()
 
     def test_hide_command_errors_and_invalid_json(self):
@@ -116,5 +131,5 @@ class GkeTargetTests(unittest.TestCase):
         for responses in ([failure], ["private diagnostic"], [json.dumps(self.config), failure]):
             self.read.side_effect = responses
             with self.assertRaises(SystemExit) as error:
-                verify_target(self.path, PROJECT, ZONE, NAME)
+                verify_target(self.path, PROJECT, ZONE, NAME, "cluster")
             self.assertNotIn("private diagnostic", str(error.exception))

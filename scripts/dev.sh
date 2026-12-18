@@ -40,7 +40,7 @@ provision() {
     stop 'An installation is already recorded. Use make dev-status and review it before rebuilding.'
   make release-ready WORKLOAD="${WORKLOAD:-http-service}"
   selected=$(python3 scripts/release.py --check)
-  read -r workload storage <<< "$selected"
+  read -r workload storage extras <<< "$selected"
   check_workload
   for layer in foundation cluster; do
     plan "$layer"
@@ -90,6 +90,7 @@ retire_workload() {
   local pv handle disk disks name remaining
   source scripts/cluster.sh
   [[ -z ${WORKLOAD:-} ]] || check_workload
+  python3 -m scripts.dev preflight platform --dedicated
   bash scripts/namespaces.sh inspect
   workload_inventory
   remove_probe
@@ -126,7 +127,7 @@ retire() {
     echo "Checking for remaining network resources in $project."
     python3 -m scripts.dev preflight cluster --network-only
     selected=$(python3 scripts/release.py --check)
-    read -r workload storage <<< "$selected"
+    read -r workload storage extras <<< "$selected"
     [[ -z ${WORKLOAD:-} ]] || check_workload
     mode=network-only
   fi
@@ -145,7 +146,11 @@ retire() {
 # Preserve the retired manifests and credentials without pinning the next build to this commit.
 archive_release() {
   local retained item archive
-  local -a private_files=("$dev/release.json" "$argo")
+  local -a private_files=()
+  if [[ -f $dev/bare.json ]]; then private_files+=("$dev/bare.json"); fi
+  if [[ -f $dev/recovery.json ]]; then private_files+=("$dev/recovery.json"); fi
+  if [[ -e $dev/release.json ]]; then private_files+=("$dev/release.json" "$argo"); fi
+  (( ${#private_files[@]} )) || stop 'Missing both release and recovery records.'
   retained=$(gcloud container clusters list --project="$project" --filter='name=kdp-dev' --format='value(name)') ||
     stop 'Cluster inventory unavailable. Keep the current release lock.'
   [[ -z $retained ]] || stop 'Cluster still present. Keep the current release lock.'
@@ -188,6 +193,7 @@ main() {
       if [[ -n $clusters ]]; then
         source scripts/cluster.sh
         workload_inventory
+        tracked_status
       fi ;;
     *) stop 'Choose plan, apply, up, down or status.' ;;
   esac

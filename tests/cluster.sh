@@ -64,3 +64,46 @@ if wait_release b >/dev/null; then exit 1; fi
 selected=b
 wait_release b >/dev/null
 [[ $storage == stateless && $workload == sample ]]
+
+# TRACK_DEV may be different when reconnecting. Read the actual ApplicationSet.
+argo=/nonexistent TRACK_DEV=false
+digest=ghcr.io/demo/sample@sha256:$(printf '%064d' 1)
+other=ghcr.io/demo/sample@sha256:$(printf '%064d' 2)
+kdev() {
+  case "$*" in
+    'get crd/applicationsets.argoproj.io --ignore-not-found -o name')
+      if [[ $failure != uninstalled ]]; then echo installed; fi ;;
+    '-n argocd get applications.argoproj.io/kdp-root --ignore-not-found '*)
+      if [[ $failure == missing ]]; then echo ghcr.io/demo/sample; fi ;;
+    '-n argocd get applicationsets.argoproj.io/dev-image --ignore-not-found -o jsonpath='*)
+      case $failure in
+        absent|missing) ;;
+        error) echo 'dev-image ErrorOccurred=True ParametersGenerated=False ResourcesUpToDate=False' ;;
+        stale) echo 'dev-image ErrorOccurred=False ResourcesUpToDate=False ParametersGenerated=True' ;;
+        *) echo 'dev-image ParametersGenerated=True ResourcesUpToDate=True ErrorOccurred=False' ;;
+      esac ;;
+    '-n argocd get deployment/argocd-applicationset-controller '*)
+      if [[ $failure == stopped ]]; then echo 0/1; else echo 1/1; fi ;;
+    '-n argocd get applications.argoproj.io/sample '*)
+      if [[ $failure == invalid ]]; then echo 'image:latest'; else echo "$digest"; fi ;;
+    '-n app-dev get deployment/sample '*)
+      if [[ $failure == lag ]]; then echo "$other"; else echo "$digest"; fi ;;
+    '-n app-dev get pods -l app.kubernetes.io/name=sample '*)
+      case $failure in
+        partial) echo "$other $digest" ;;
+        empty) ;;
+        unavailable) return 1 ;;
+        *) echo "$digest $digest" ;;
+      esac ;;
+    *) return 1 ;;
+  esac
+}
+status=$(tracked_status)
+[[ $status == *"ErrorOccurred=False"*"Application image  $digest"*"Deployment image   $digest"* ]]
+for failure in absent uninstalled; do
+  status=$(TRACK_DEV=true tracked_status)
+  [[ -z $status ]]
+done
+for failure in missing stopped error stale lag partial empty invalid unavailable; do
+  if tracked_status >/dev/null 2>&1; then echo "Missed tracking failure $failure" >&2; exit 1; fi
+done

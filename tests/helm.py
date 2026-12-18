@@ -117,7 +117,12 @@ for name, kind in WORKLOADS.items():
         check_container(pod, container)
 
 check_ingress(objects)
-require(objects["Deployment", "argocd-applicationset-controller"]["spec"]["replicas"] == 0,
+appset = objects["Deployment", "argocd-applicationset-controller"]["spec"]
+tracked = sys.argv[1:] == ["true"]
+if tracked:
+    args = appset["template"]["spec"]["containers"][0]["args"]
+    require("--policy=create-update" in args, "generator deletion policy")
+require(appset["replicas"] == int(tracked),
         "unexpected ApplicationSet workload")
 # This chart's Role is confined to argocd. Check destination grants in test_argocd_rbac.py.
 require(objects["Role", "argocd-application-controller"]["rules"] == [

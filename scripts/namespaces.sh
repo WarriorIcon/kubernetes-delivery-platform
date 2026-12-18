@@ -3,17 +3,37 @@
 set -euo pipefail
 stop() { echo "$*" >&2; exit 1; }
 case "${1:-}" in
-  install) [[ $# == 1 ]] || exit 2 ;;
+  install|recover) [[ $# == 1 ]] || exit 2 ;;
   verify) [[ $# == 1 || ( $# == 2 && $2 == --allow-missing ) ]] || exit 2 ;;
   inspect) [[ $# == 1 || ( $# == 2 && $2 == --before-pvc ) ]] || exit 2 ;;
   remove) [[ $# -le 2 ]] || exit 2 ;;
-  *) stop 'Expected install, verify, inspect or remove.' ;;
+  *) stop 'Expected install, recover, verify, inspect or remove.' ;;
 esac
-source scripts/cluster.sh
+if [[ $1 == recover ]]; then
+  source scripts/cluster.sh --describe
+else
+  source scripts/cluster.sh
+fi
 namespaces=(app-dev)
 if [[ $storage == postgres ]]; then namespaces+=(data-dev); fi
 records="${dev:?}/namespaces"
 [[ ! -L $records ]] || stop 'Review the namespace records directory.'
+
+# Bind each nonsecret receipt to the original cluster, selected release and
+# namespace. Store no kubeconfig, Terraform state or personal login in a receipt.
+if [[ $1 == install || $1 == recover ]]; then
+  bucket=$(terraform -chdir="$boot" output -raw state_bucket)
+  cluster_uid=$(kdev get namespace/kube-system -o jsonpath='{.metadata.uid}')
+  [[ $bucket =~ ^tfstate-dev-[a-f0-9]{24}$ && $cluster_uid =~ ^[a-f0-9-]{36}$ ]] || stop 'Check receipt target.'
+  receipts="gs://$bucket/dev/receipts/$cluster_uid"
+  if [[ $1 == recover ]]; then
+    digest=${fingerprint:?}
+  else
+    digest=$(sha256sum <"$dev/release.json")
+  fi
+  revision=$(git rev-parse HEAD)
+  lock="${digest%% *} $revision $workload $storage ${extras:--}"
+fi
 
 if [[ $1 == install ]]; then
   # Check all names before any writes. Never take over a Terraform-managed namespace.
@@ -25,10 +45,12 @@ if [[ $1 == install ]]; then
     component=app.kubernetes.io/component
     uid=$(kdev create -k "$overlay" -l "$component=namespace" -o jsonpath='{.metadata.uid}')
     [[ $uid =~ ^[a-f0-9-]{36}$ ]] || stop "Check the namespace creation result for $ns."
-    # A values-only release can change the Git revision without replacing the namespace.
+    # Retain the UID locally first, even if the recovery upload fails.
     record=$(mktemp "$records/$ns.XXXXXXXX")
     printf '%s\n' "$uid" > "$record"
     mv -T "$record" "$records/$ns.uid"
+    # Require a new object to preserve the first recorded creation.
+    printf '%s %s\n' "$lock" "$uid" | gcloud storage cp --if-generation-match=0 - "$receipts/$ns"
     # The namespace controller creates default. Claim only the declared fields, without force.
     kdev -n "$ns" wait --for=create serviceaccount/default --timeout=60s
     kdev apply --server-side --field-manager=kdp-bootstrap -k "$overlay" -l "$component=default-account"
@@ -40,7 +62,7 @@ if [[ $1 == install ]]; then
   exit 0
 fi
 
-# Only retirement retries may skip an already removed namespace.
+# Recovery and retirement may encounter partially created or removed namespaces.
 declare -A pending=()
 for ns in "${namespaces[@]}"; do
   owner=$(kdev get "namespace/$ns" --ignore-not-found \
@@ -50,12 +72,26 @@ for ns in "${namespaces[@]}"; do
     continue
   fi
   file="$records/$ns.uid"
+  if [[ $1 == recover ]]; then
+    receipt=$(gcloud storage cat "$receipts/$ns")
+    uid=${owner%%/*}
+    [[ $uid =~ ^[a-f0-9-]{36}$ && $owner == "$uid/kdp-bootstrap" && $receipt == "$lock $uid" ]] ||
+      stop "Review the original commit, workload selection and UID receipt for $ns."
+    if [[ ! -e $file && ! -L $file ]]; then
+      pending[$ns]=$uid
+      continue
+    fi
+  fi
   [[ -f $file && ! -L $file ]] || stop "Missing namespace creation record for $ns."
   uid=$(<"$file")
   [[ $uid =~ ^[a-f0-9-]{36}$ && $owner == "$uid/kdp-bootstrap" ]] || stop "Review $ns owner, UID and deletion status."
   pending[$ns]=$uid
 done
 if [[ $1 == verify ]]; then exit 0; fi
+if [[ $1 == recover && $storage != postgres ]]; then
+  other=$(kdev get namespace/data-dev --ignore-not-found -o name)
+  [[ -z $other ]] || stop 'Unexpected data-dev namespace for this release.'
+fi
 
 phase=workload
 if [[ $1 == remove ]]; then
@@ -74,9 +110,9 @@ fi
 
 # Match generated dependents to the exact controller UID in this namespace.
 # The retirement helper also checks Argo CD tracking annotations before any deletes.
+IFS=',' read -ra additional <<< "${extras:-}"
 check_workload_item() {
-  local service=$workload controller=none
-  if [[ $ns == data-dev ]]; then service=postgres; fi
+  local service controller=none
   if [[ $parent =~ ^[a-zA-Z0-9-]+$ && $controlled == true ]]; then
     controller=${objects[$parent]:-none}
   fi
@@ -87,9 +123,29 @@ check_workload_item() {
       [[ $storage == postgres && $manager == kdp-bootstrap ]]; return ;;
   esac
   [[ $phase == workload ]] || return 1
+  local services=(postgres)
+  if [[ $ns == app-dev ]]; then services=("$workload" "${additional[@]}"); fi
+  for service in "${services[@]}"; do
+    case "$ns/$item" in
+      app-dev/apps/v1/Deployment/"$service"|app-dev/v1/Service/"$service"|\
+      app-dev/autoscaling/v2/HorizontalPodAutoscaler/"$service")
+        [[ $manager == argocd ]]; return ;;
+      app-dev/apps/v1/ReplicaSet/"$service"-*)
+        if [[ $controller == "apps/v1/Deployment/$service" ]]; then return 0; fi ;;
+      app-dev/v1/Pod/"$service"-*)
+        if [[ $controller == apps/v1/ReplicaSet/"$service"-* ]]; then return 0; fi ;;
+      */discovery.k8s.io/v1/EndpointSlice/"$service"-*)
+        if [[ $controller == "v1/Service/$service" ]]; then return 0; fi ;;
+      */v1/Endpoints/"$service")
+        [[ $endpoints == endpoint-controller && -n ${objects[service/$service]:-} ]]; return ;;
+    esac
+  done
+  for service in "${additional[@]}"; do
+    if [[ $ns/$item == "app-dev/networking.k8s.io/v1/NetworkPolicy/$service-client-to-http" ]]; then
+      [[ $manager == argocd ]]; return
+    fi
+  done
   case "$ns/$item" in
-    app-dev/apps/v1/Deployment/"$workload"|app-dev/v1/Service/"$workload"|\
-    app-dev/autoscaling/v2/HorizontalPodAutoscaler/"$workload"|\
     app-dev/networking.k8s.io/v1/NetworkPolicy/client-to-http|\
     data-dev/networking.k8s.io/v1/NetworkPolicy/api-to-database|data-dev/networking.k8s.io/v1/NetworkPolicy/migrate-to-database)
       [[ $manager == argocd ]] ;;
@@ -97,13 +153,9 @@ check_workload_item() {
       [[ $workload == url-shortener && $manager == kdp-bootstrap ]] ;;
     data-dev/v1/Service/postgres|data-dev/apps/v1/StatefulSet/postgres|data-dev/batch/v1/Job/migrate)
       [[ $manager == kdp-bootstrap ]] ;;
-    app-dev/apps/v1/ReplicaSet/"$workload"-*) [[ $controller == "apps/v1/Deployment/$workload" ]] ;;
-    app-dev/v1/Pod/"$workload"-*) [[ $controller == apps/v1/ReplicaSet/"$workload"-* ]] ;;
     data-dev/v1/Pod/migrate-*) [[ $controller == batch/v1/Job/migrate ]] ;;
     data-dev/v1/Pod/postgres-0|data-dev/apps/v1/ControllerRevision/postgres-*)
       [[ $controller == apps/v1/StatefulSet/postgres ]] ;;
-    */discovery.k8s.io/v1/EndpointSlice/"$service"-*) [[ $controller == "v1/Service/$service" ]] ;;
-    */v1/Endpoints/"$service") [[ $endpoints == endpoint-controller && -n ${objects[service]:-} ]] ;;
     *) return 1 ;;
   esac
 }
@@ -124,7 +176,7 @@ for ns in "${namespaces[@]}"; do
     [[ -n $api ]] || continue
     [[ $uid =~ ^[a-zA-Z0-9-]+$ && -n $rest ]] || stop "Incomplete resource metadata in $ns."
     objects[$uid]="$api/$kind/$name"
-    if [[ $api/$kind == v1/Service ]]; then objects[service]=$name; fi
+    if [[ $api/$kind == v1/Service ]]; then objects[service/$name]=$name; fi
   done <<< "$inventory"
   while read -r api kind name uid manager parent controlled endpoints extra; do
     [[ -n $api ]] || continue
@@ -132,7 +184,10 @@ for ns in "${namespaces[@]}"; do
     item="$api/$kind/$name"
     case "$item" in
       v1/Event/*|events.k8s.io/v1/Event/*|v1/ConfigMap/kube-root-ca.crt) ;;
-      v1/ServiceAccount/default|v1/ServiceAccount/runtime|v1/ResourceQuota/workload|\
+      # The namespace controller creates default before bootstrap can label it.
+      v1/ServiceAccount/default)
+        [[ $manager == kdp-bootstrap || $manager == '<none>' ]] || stop "Review $ns/$item ownership." ;;
+      v1/ServiceAccount/runtime|v1/ResourceQuota/workload|\
       networking.k8s.io/v1/NetworkPolicy/default-deny-ingress|rbac.authorization.k8s.io/v1/Role/workload-observer)
         [[ $manager == kdp-bootstrap ]] || stop "Review $ns/$item ownership." ;;
       rbac.authorization.k8s.io/v1/Role/network-policy-reader|rbac.authorization.k8s.io/v1/Role/network-policy-reconciler|\
@@ -147,6 +202,23 @@ for ns in "${namespaces[@]}"; do
   done <<< "$inventory"
 done
 if [[ $1 == inspect ]]; then exit 0; fi
+if [[ $1 == recover ]]; then
+  # Only commit the candidate after every live owner, receipt and inventory matches.
+  restore=--restore
+  if (( ${#pending[@]} == 0 )) && [[ ! -e $records ]]; then
+    controller=$(kdev get namespace/argocd --ignore-not-found -o name)
+    if [[ -z $controller ]]; then restore=--restore-bare; fi
+  fi
+  python3 scripts/release.py "$restore" "$fingerprint"
+  for ns in "${!pending[@]}"; do
+    file="$records/$ns.uid"
+    if [[ ! -e $file ]]; then
+      mkdir -p "$records"
+      (set -C; printf '%s\n' "${pending[$ns]}" >"$file")
+    fi
+  done
+  exit 0
+fi
 
 # The API checks the original UID atomically, even if the name was reused during review.
 for ns in "${namespaces[@]}"; do

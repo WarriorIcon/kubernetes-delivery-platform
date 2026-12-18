@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+from copy import deepcopy
 import subprocess
 import tempfile
 import unittest
@@ -98,6 +99,8 @@ class Cluster:
         self.changes = []
 
     def __call__(self, *args, stdin=None):
+        if args[:2] == ("get", "crd/" + r.SETS):
+            return "crd/installed" if getattr(self, "generator", None) else ""
         if args[:2] == ("get", "crd/" + r.VPA):
             return "" if self.vpa is None else "crd/installed"
         if args[:4] == ("-n", r.APP, "get", r.VPA) or args[:4] == ("-n", r.DB, "get", r.VPA):
@@ -127,7 +130,12 @@ class Cluster:
         if action == "delete":
             if "--wait=true" not in options:
                 raise AssertionError("Expected blocking deletes.")
-            if resource in (ROOT_APP, APPLICATION, r.ARGO + "/http-service", POLICY_APP):
+            if resource == r.SETS + "/dev-image":
+                if "--cascade=orphan" not in options:
+                    raise AssertionError("Retain workload resources while detaching the generator.")
+                self.generator = None
+                self.application["metadata"].pop("ownerReferences")
+            elif resource in (ROOT_APP, APPLICATION, r.ARGO + "/http-service", POLICY_APP):
                 if "--cascade=orphan" not in options:
                     raise AssertionError("Detach first.")
                 if resource == ROOT_APP:
@@ -149,6 +157,8 @@ class Cluster:
             return ""
         if action != "get":
             raise AssertionError("Unexpected operation.")
+        if resource == r.SETS:
+            return json.dumps({"items": [self.generator]})
         if resource == r.ARGO:
             if not self.crd:
                 raise AssertionError("CRD does not exist.")
@@ -177,7 +187,7 @@ class Cluster:
 class RetirementTests(unittest.TestCase):
     def setUp(self):
         self.kube = Cluster()
-        inspection = patch("scripts.retire.subprocess.run")
+        inspection = patch("scripts.retire.run")
         self.inspect = inspection.start()
         self.addCleanup(inspection.stop)
         for target, value in (("builtins.input", PROJECT), ("scripts.retire.sys.stdin.isatty", True),
@@ -272,7 +282,7 @@ class RetirementTests(unittest.TestCase):
             lambda c: c.parent["spec"]["destination"].update(namespace=r.APP),
             lambda c: c.parent["spec"]["source"].update(targetRevision="main"),
             lambda c: c.parent["spec"]["source"]["helm"]["valuesObject"].update(unexpected={}),
-            lambda c: c.parent["spec"]["source"]["helm"]["valuesObject"]["network"]["spec"].update(project="other"),
+            lambda c: c.parent["spec"]["source"]["helm"]["valuesObject"].update(primary="other"),
             lambda c: setattr(c, "parent", parent(LOCK, "network")),
             lambda c: setattr(c, "parent", parent(LOCK, "b")),
             lambda c: c.application["metadata"].update(annotations={}),
@@ -283,6 +293,34 @@ class RetirementTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 r.retire(cluster, PROJECT, LOCK)
             self.assertFalse(cluster.changes)
+
+    def test_detach_tracked_application_only_with_exact_generator(self):
+        lock = dict(LOCK, tracked=LOCK["image"], candidate=None)
+        root = r.release.root_source(lock, "a")
+        self.kube.parent = parent(lock, "a")
+        item, = (o for o in r.release.children(root) if o["kind"] == "ApplicationSet")
+        self.kube.generator = deepcopy(item)
+        tracking = "kdp-root:argoproj.io/ApplicationSet:argocd/dev-image"
+        self.kube.generator["metadata"].update(uid="set-uid", annotations={"argocd.argoproj.io/tracking-id": tracking})
+        service = self.kube.application
+        service["metadata"]["annotations"] = {}
+        service["metadata"]["labels"]["kdp-release"] = "dev-image"
+        service["metadata"]["ownerReferences"] = [{"kind": "ApplicationSet", "uid": "set-uid", "controller": True}]
+        params = {"name": "image", "forceString": True, "value": lock["image"]}
+        service["spec"]["source"]["helm"]["parameters"] = [params]
+        for attack in ("owner", "image", "generator"):
+            other = deepcopy(self.kube)
+            if attack == "owner":
+                other.application["metadata"]["ownerReferences"][0]["uid"] = "foreign"
+            if attack == "image":
+                other.application["spec"]["source"]["helm"]["parameters"][0]["value"] = "other/repo:tag"
+            if attack == "generator":
+                other.generator["spec"]["generators"][0]["git"]["revision"] = "untrusted"
+            with self.assertRaises(SystemExit):
+                r.retire(other, PROJECT, lock)
+            self.assertFalse(other.changes)
+        r.retire(self.kube, PROJECT, lock)
+        self.assertEqual(self.kube.changes[:3], [ROOT_APP, r.SETS + "/dev-image", APPLICATION])
 
     def test_no_candidate_lock_rejects_even_a_matching_b_tree(self):
         self.kube.parent = parent(LOCK, "b")

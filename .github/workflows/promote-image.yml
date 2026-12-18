@@ -1,0 +1,54 @@
+name: Promote shortener image
+
+on:
+  schedule:
+    - cron: '21 * * * *'
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Propose the latest verified dev image or promote the current dev digest
+        type: choice
+        options: [dev, production]
+        required: true
+      digest:
+        description: Enter the tested dev digest for production only (sha256 followed by a colon and 64 hex digits)
+        type: string
+        required: false
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: shortener-image-promotion
+  cancel-in-progress: false
+
+jobs:
+  propose:
+    if: >-
+      github.repository == 'WarriorIcon/kubernetes-delivery-platform' &&
+      github.ref == 'refs/heads/main' && github.ref_protected &&
+      vars.IMAGE_PROMOTION == 'enabled' &&
+      (inputs.target != 'production' || vars.PRODUCTION_PROMOTION == 'enabled')
+    environment: image-promotion
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        id: bot
+        with:
+          client-id: ${{ vars.PROMOTION_APP_CLIENT_ID }}
+          private-key: ${{ secrets.PROMOTION_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Verify the release and propose a single digest change
+        env:
+          BOT_TOKEN: ${{ steps.bot.outputs.token }}
+          VALIDATION_TOKEN: ${{ github.token }}
+          TARGET: ${{ inputs.target || 'dev' }}
+          DIGEST: ${{ inputs.digest }}
+          AUTO_MERGE_DEV: ${{ vars.AUTO_MERGE_DEV }}
+        run: python3 scripts/promote_image.py

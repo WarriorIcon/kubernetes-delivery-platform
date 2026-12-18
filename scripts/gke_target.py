@@ -25,7 +25,7 @@ def _named(entries, name, kind):
     return matches[0]
 
 
-def verify_target(kubeconfig, project, location, name):
+def verify_target(kubeconfig, project, location, name, cluster_root):
     """Return the verified server URL or stop before platform access."""
     path = Path(kubeconfig)
     if not path.is_absolute() or path.is_symlink() or not path.is_file():
@@ -61,4 +61,16 @@ def verify_target(kubeconfig, project, location, name):
     server = f"https://{host}"
     if cluster.get("server") != server:
         raise SystemExit("The named kubeconfig server differs from the live dev cluster DNS endpoint.")
+    # A fresh get-credentials call could also match a replacement cluster with the
+    # same name. Compare its unique endpoint with the original Terraform record.
+    raw = _read(["terraform", f"-chdir={cluster_root}", "show", "-json"])
+    try:
+        modules = json.loads(raw)["values"]["root_module"]["child_modules"]
+        state, = (r["values"] for m in modules for r in m["resources"]
+                  if r["address"] == "module.gke.google_container_cluster.this")
+        dns = state["control_plane_endpoints_config"][0]["dns_endpoint_config"][0]
+        if (state["project"], state["location"], state["name"], dns["endpoint"]) != (project, location, name, host):
+            raise ValueError
+    except (KeyError, ValueError, IndexError, TypeError):
+        raise SystemExit("Check GKE identity. Expected the cluster and DNS endpoint recorded in Terraform state.") from None
     return server

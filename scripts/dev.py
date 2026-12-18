@@ -221,7 +221,7 @@ def platform_target(root, project, bucket):
     check_backend(previous, bucket, "dev/cluster")
     location = output(previous, "location")
     kubeconfig = str(PRIVATE / "kubeconfig")
-    server = verify_target(kubeconfig, project, location, output(previous, "cluster_name"))
+    server = verify_target(kubeconfig, project, location, output(previous, "cluster_name"), previous)
     return {"project_id": project, "location": location, "kubeconfig_path": kubeconfig, "cluster_server": server}
 
 
@@ -331,12 +331,9 @@ def check_layer(root, layer, project, bucket, plan=None, revisions=(), retire_ph
                 raise SystemExit("Foundation removal requires a separate review.")
             return
         if plan == "retire.tfplan":
-            if any(item["change"]["actions"] not in (["delete"], ["no-op"]) for item in changes):
-                raise SystemExit("Expected a destroy-only cluster plan.")
-            if network_only:
-                check_network_deletions(changes, project)
-            else:
-                check_platform_retired(root, project, bucket)
+            location = check_cluster_deletions(changes, expected, network_only)
+            if not network_only:
+                check_platform_retired(root, project, bucket, location)
         elif any("delete" in item["change"]["actions"] for item in changes):
             raise SystemExit("Refusing replacement. Retire the existing dev cluster first.")
 
@@ -377,35 +374,100 @@ def check_recovery_target(project, bucket):
             raise SystemExit("Recovery requires a clean inventory. Inspect " + kind + " in the dev project.")
 
 
-def check_network_deletions(changes, project):
-    expected = {
-        "module.network.google_compute_network.cluster": "kdp-dev-vpc",
-        "module.network.google_compute_subnetwork.cluster": "kdp-dev-nodes",
-        "module.network.google_compute_router.cluster": "kdp-dev-router",
-        "module.network.google_compute_router_nat.outbound": "kdp-dev-nat",
+def check_cluster_deletions(changes, settings, network_only):
+    """A plan's input variables alone say nothing about the objects already in state."""
+    project = settings["project_id"]
+    autopilot = settings["mode"] == "autopilot"
+    location = settings["region"] if autopilot else settings["zone"]
+    region = location if autopilot else location.rsplit("-", 1)[0]
+    regional = f"projects/{project}/regions/{region}"
+    # Match the provider's prior IDs as well as the Terraform addresses and attributes.
+    targets = {
+        "module.network.google_compute_network.cluster": dict(
+            name="kdp-dev-vpc", id=f"projects/{project}/global/networks/kdp-dev-vpc"),
+        "module.network.google_compute_subnetwork.cluster": dict(
+            name="kdp-dev-nodes", region=region, id=f"{regional}/subnetworks/kdp-dev-nodes"),
+        "module.network.google_compute_router.cluster": dict(
+            name="kdp-dev-router", region=region, id=f"{regional}/routers/kdp-dev-router"),
+        "module.network.google_compute_router_nat.outbound": dict(
+            name="kdp-dev-nat", region=region, router="kdp-dev-router", id=f"{project}/{region}/kdp-dev-router/kdp-dev-nat"),
     }
+    cluster = "module.gke.google_container_cluster.this"
+    if not network_only:
+        targets[cluster] = dict(name="kdp-dev", location=location, enable_autopilot=autopilot,
+                                id=f"projects/{project}/locations/{location}/clusters/kdp-dev")
+        if not autopilot:
+            targets["module.gke.google_container_node_pool.workers[0]"] = dict(
+                name="workers", location=location, cluster="kdp-dev", id=f"{project}/{location}/kdp-dev/workers")
     for item in changes:
-        change = item["change"]
-        if change["actions"] == ["no-op"]:
+        address, change = item.get("address"), item["change"]
+        if (address == "module.gke.data.google_container_engine_versions.zone[0]" and not autopilot
+                and item.get("mode") == "data" and change["actions"] == ["no-op"]):
             continue
         before = change.get("before") or {}
-        if (change["actions"] != ["delete"] or item.get("address") not in expected
-                or before.get("project") != project or before.get("name") != expected[item["address"]]):
-            raise SystemExit("Expected only the reviewed dev networking resources during recovery.")
+        target = targets.pop(address, None)
+        if (change["actions"] != ["delete"] or not target or item.get("deposed") or item.get("previous_address")
+                or before.get("project") != project or any(before.get(k) != v for k, v in target.items())):
+            raise SystemExit(f"Unexpected destroy action or prior identity for {address}. Review the cluster plan.")
+    if cluster in targets:
+        raise SystemExit("A full retirement must include the verified dev cluster.")
+    return location
 
 
-def check_platform_retired(root, project, bucket):
+def check_dedicated_cluster(kube):
+    """Stop before removing workloads from a cluster that another team is using."""
+    from .retire import INVENTORY
+
+    # GKE manages these system namespaces. Review new add-ons before expanding this list.
+    system = {"kube-system", "gke-gmp-system", "gmp-system", "gmp-public", "gke-managed-cim",
+              "gke-managed-system", "gke-managed-metrics-server", "gke-managed-volumepopulator",
+              "gke-managed-filestorecsi", "gke-managed-networking-dra-driver"}
+    # Namespace and application ownership checks cover app-dev and data-dev separately.
+    items = json.loads(kube("get", INVENTORY, "--all-namespaces", "-o", "json"))["items"]
+    controllers = {"argocd-application-controller": "StatefulSet", "argocd-applicationset-controller": "Deployment",
+                   "argocd-server": "Deployment", "argocd-repo-server": "Deployment", "argocd-redis": "Deployment",
+                   "argocd-redis-secret-init": "Job"}
+    if not isinstance(items, list):
+        raise SystemExit("Expected a complete cluster workload inventory.")
+    owners = {obj["metadata"]["uid"]: obj for obj in items if obj["metadata"]["namespace"] == "argocd"}
+    for obj in items:
+        kind, meta = obj["kind"], obj["metadata"]
+        ns, name = meta["namespace"], meta["name"]
+        if ns in system or ns in ("app-dev", "data-dev") or (ns, kind, name) == ("default", "Service", "kubernetes"):
+            continue
+        labels = meta.get("labels", {})
+        component = labels.get("app.kubernetes.io/name")
+        if (ns == "argocd" and labels.get("app.kubernetes.io/instance") == "argocd"
+                and labels.get("app.kubernetes.io/managed-by") == "Helm" and component in controllers):
+            if name == component and (kind == controllers[name] or (kind == "Service" and controllers[name] != "Job")):
+                continue
+            # A Pod or ReplicaSet must belong to the corresponding chart controller.
+            parents = [owners.get(ref["uid"]) for ref in meta.get("ownerReferences", []) if ref.get("controller")]
+            if len(parents) == 1 and parents[0]:
+                parent = parents[0]
+                allowed = {"ReplicaSet": ("Deployment",), "Pod": ("ReplicaSet", "StatefulSet", "Job")}
+                if (parent["kind"] in allowed.get(kind, ())
+                        and parent["metadata"].get("labels", {}).get("app.kubernetes.io/name") == component):
+                    continue
+        raise SystemExit(f"Review unrelated workload {ns}/{kind}/{name} before retiring this dedicated cluster.")
+
+
+def check_platform_retired(root, project, bucket, location):
     """A cluster destroy must never strand workloads or a bound disk."""
     from .cluster_client import Client
     from .retire import assert_retired
 
     check_legacy_state(bucket)
-    kube = Client(platform_target(root, project, bucket))
+    target = platform_target(root, project, bucket)
+    if target["location"] != location:
+        raise SystemExit("The live cluster and the destroy plan target different locations.")
+    kube = Client(target)
     if kube("get", "namespace", "app-dev", "data-dev", "--ignore-not-found", "-o", "name").strip():
         raise SystemExit("Workload namespaces still exist. Run make dev-down before cluster deletion.")
     assert_retired(kube)
     if kube("get", "pv", "-o", "name").strip():
         raise SystemExit("Review remaining volumes before deleting the cluster.")
+    check_dedicated_cluster(kube)
 
 
 def verified_project(root):
@@ -430,12 +492,13 @@ def main():
     parser.add_argument("--revisions", nargs="+", default=(), help="Recorded Cloud Run revisions, A then B.")
     parser.add_argument("--retire-phase", choices=RUN_PHASES, help="Last Cloud Run phase before retirement.")
     parser.add_argument("--retired", action="store_true", help="Require no workloads before namespace removal.")
+    parser.add_argument("--dedicated", action="store_true", help="Check for unrelated workloads before retirement.")
     parser.add_argument("--network-only", action="store_true", help="Recover after verified GKE deletion.")
     args = parser.parse_args()
     if args.network_only and (args.action != "preflight" or args.layer != "cluster"):
         parser.error("--network-only requires preflight cluster.")
-    if args.retired and (args.action != "preflight" or args.layer != "platform"):
-        parser.error("--retired requires preflight platform.")
+    if (args.retired or args.dedicated) and (args.action != "preflight" or args.layer != "platform"):
+        parser.error("--retired and --dedicated require preflight platform.")
     if args.plan is not None:
         names = RUN_PHASES if args.layer == "cloud-run" else (args.layer,)
         allowed = {name + ".tfplan" for name in names if name}
@@ -459,10 +522,14 @@ def main():
         target = platform_target(root, project, bucket)
         if args.action == "init":
             check_legacy_state(bucket)
-        if args.retired:
+        if args.dedicated or args.retired:
             from .cluster_client import Client
             from .retire import assert_retired
-            assert_retired(Client(target))
+            kube = Client(target)
+            if args.dedicated:
+                check_dedicated_cluster(kube)
+            if args.retired:
+                assert_retired(kube)
     elif args.action == "init":
         initialize(root, args.layer, project, bucket)
     else:

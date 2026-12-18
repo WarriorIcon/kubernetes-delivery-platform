@@ -1,10 +1,10 @@
 # Deploy and roll back on GKE
 
-[Provision the environment](google-cloud.md#choose-a-target) with `make dev-up` or `make dev-up WORKLOAD=url-shortener`. Both commands install Argo CD, register one parent and deploy release A. Keep that checkout and Git commit through teardown.
+[Provision the environment](google-cloud.md#choose-a-target) with `make dev-up` or `make dev-up WORKLOAD=url-shortener`. Both commands install Argo CD, register one parent and deploy release A. Add `EXTRA_APPS=http-service` to the Go command for a second service. Only the primary changes during promotion. Keep that checkout and Git commit through teardown.
 
 | Action | Command | What to look for |
 | --- | --- | --- |
-| Check the running release | `make dev-status` | Three Applications, a ready Deployment and an active autoscaler |
+| Check the running release | `make dev-status` | One root and two children per service, ready Deployments and active autoscalers |
 | Preview B locally | `make compare` or `make compare WORKLOAD=url-shortener` | HTTP changes the image. Go changes the allowed origins. |
 | Promote A to B | `make promote` | A new ReplicaSet takes traffic as its pods become ready. |
 | Restore A | `make rollback` | The previous image or configuration returns. |
@@ -14,11 +14,13 @@
 
 ### Install Argo CD
 
-The [installer](../scripts/install-argo.sh) applies the [namespace baseline](../deploy/kubernetes-baseline/namespaces/), installs Argo CD from a checksum-verified Helm chart and registers [kdp-root](../deploy/argocd/root-application.yaml). The [parent chart](../deploy/argocd/root/templates/applications.yaml) creates the child Applications from a reviewed GitHub commit. First it enables only [network-policy](../deploy/argocd/network-application.yaml). The operator workflow waits for those rules to sync.
+The [installer](../scripts/install-argo.sh) applies the [namespace baseline](../deploy/kubernetes-baseline/namespaces/), installs Argo CD from a checksum-verified Helm chart and registers [kdp-root](../deploy/argocd/root-application.yaml). The [parent chart](../deploy/argocd/root/templates/applications.yaml) creates the child Applications from a reviewed GitHub commit. Each service gets a Kustomize network child first. The first is `network-policy` and the others are `net-<name>`. Each has separate policy names. Inspect them with `make tree WORKLOAD=url-shortener EXTRA_APPS=http-service`.
+
+After recovering a bare cluster, run `make release-ready` with the same options before `make argo-install`. For a stateless service follow with `make deploy`. For the Go example, first review the database manifests below and run `source scripts/cluster.sh && python3 scripts/database.py bootstrap` only on an empty installation. An existing Argo CD installation needs inspection before resuming.
 
 ### Deploy A
 
-Once networking and any database are ready, the workflow enables the [workload child](../deploy/argocd/application.yaml) on the parent. Argo CD renders the [HTTP chart](../deploy/charts/http-service/) with [values for the selected service](../deploy/applications/). Kubernetes rolls out the pods. The command checks the selected values, sync status, health, HPA and at least two available replicas.
+Once networking and any database are ready, the workflow enables each [service Application](../deploy/argocd/root/templates/_service.tpl) on the parent. Argo CD renders the [HTTP chart](../deploy/charts/http-service/) with [values for the selected service](../deploy/applications/). Kubernetes rolls out the pods. The command checks the selected values, sync status, health, HPA and at least two available replicas.
 
 ```mermaid
 flowchart TD
@@ -35,9 +37,11 @@ flowchart TD
 
 ### Promote and roll back
 
+The [rolling update](../deploy/charts/http-service/templates/deployment.yaml) allows one surge pod and zero unavailable replicas. Kubernetes waits for readiness before retiring old pods. This reduces disruption risk. Use a real client to measure availability. [Preview canary and blue-green strategies](../examples/rollouts/) separately without installing a controller.
+
 Release A uses `values.yaml`. B adds `release-b.yaml` at the same Git commit. [Release preparation](../scripts/release.py) builds a guarded patch for each transition. Promotion and rollback change the **parent's selected values**. The children remain under Argo CD control with auto-sync and self-healing enabled. A manual `kubectl rollout undo` can be reversed by reconciliation.
 
-A new image in GHCR does not trigger deployment. To change the available releases, review and publish the new digest in the platform repository. The dev workflow pins the source commit and keeps the active selection in the parent on the cluster. A fresh environment starts on A. Restrict write access to the parent, its source and the Argo CD namespace to trusted administrators.
+With [image tracking](promotion.md), the parent instead creates a Git file ApplicationSet for the primary. Its only dynamic input is a SHA-256 image in the approved repository. Restore the previous digest by reverting the **platform promotion PR**. The A/B commands are disabled in this mode. Keep the local checkout on the original commit through teardown. Restrict write access to the parent, its source and the Argo CD namespace to trusted administrators.
 
 If B fails, inspect the workload and events. Wait for active sync to finish. When B is selected, `make rollback` can restore A even if B never became healthy. Stop on a rejected patch and compare the actual parent with the prepared release.
 
@@ -111,11 +115,11 @@ Inspect `kdev -n data-dev get networkpolicy api-to-database -o yaml` for Go. Com
 
 ## Inspect scaling
 
-Check `kdev -n app-dev get hpa` and `kdev -n app-dev top pods`. The HPA targets 70% of requested CPU. Budget for one surge replica during rollout. The optional [Go VPA](../deploy/applications/url-shortener/vpa.yaml) provides recommendations where supported. It leaves live resource requests unchanged. [Review capacity](../infra/live/dev/cluster/README.md#cluster-mode-and-scaling) before changing limits.
+Check `kdev -n app-dev get hpa` and `kdev -n app-dev top pods`. The HPA targets 70% of requested CPU. Preview sums both services at their peak, including surge, draining replicas and probes. See [quota](../deploy/kubernetes-baseline/namespaces/base/quota.yaml). The optional [Go VPA](../deploy/applications/url-shortener/vpa.yaml) provides recommendations where supported. It leaves live resource requests unchanged. [Review capacity](../infra/live/dev/cluster/README.md#cluster-mode-and-scaling) before changing limits.
 
 ## Bring your own service
 
-Start in a public fork with a Linux container that runs as a non-root user with a read-only root filesystem. Pick a lowercase DNS label beginning with a letter, up to 53 characters. The same name selects a values directory and a network overlay.
+Start in a public fork with a Linux container that runs as a non-root user with a read-only root filesystem. Pick a lowercase DNS label beginning with a letter, up to 53 characters. The same name selects a values directory and a network overlay. Names starting with `net-` and the controller and test client names are reserved.
 
 ```bash
 mkdir -p deploy/applications/orders deploy/kubernetes-baseline/network-policies/overlays/orders
@@ -125,7 +129,9 @@ sed 's/name: http-service/name: orders/' deploy/kubernetes-baseline/network-poli
 
 1. Edit `deploy/applications/orders/values.yaml`. Pin the public image by SHA-256. Set user ID, port, health paths and resources. Check the [chart schema](../deploy/charts/http-service/values.schema.json). Keep secrets out of values and Git.
 2. Review [allowed callers](../deploy/kubernetes-baseline/network-policies/base/client-to-http.yaml) and the new overlay. Optionally add `release-b.yaml` with only the changed values. Run `make preview WORKLOAD=orders` and verify the image supports Linux amd64 and anonymous pulls.
-3. Commit and publish the reviewed files. After [project setup](google-cloud.md#new-project), run `make dev-up WORKLOAD=orders GITOPS_REPO=https://github.com/OWNER/REPO.git` with your fork URL. A standard HTTP service needs no Python or chart changes.
+3. Commit and publish the reviewed files. After [project setup](google-cloud.md#new-project), run `make dev-up WORKLOAD=orders GITOPS_REPO=https://github.com/OWNER/REPO.git` with your fork URL. A standard HTTP service needs no Python or chart changes. To run a second service alongside it, add `EXTRA_APPS=http-service`. Additional services must be stateless. A service with the migration Job must be primary.
+
+The namespace is shared. Treat the apps as mutually trusted because a pod spec can mount namespace Secrets. Use separate namespaces and restricted deployment identities for unrelated tenants.
 
 ## Verification record
 
@@ -133,4 +139,4 @@ sed 's/name: http-service/name: orders/' deploy/kubernetes-baseline/network-poli
 | --- | --- |
 | Local | `make check` covers operator controls, rendered resources and mocked Terraform plans. `make chart-check` verifies the upstream chart and its permissions. |
 | GKE | [Earlier direct-Application deployment](https://github.com/WarriorIcon/kubernetes-delivery-platform/commit/e18af70e134f28bcdf5c7ae864e6ba050ff3674c) ran release A with two ready API pods, PostgreSQL, a completed migration and a bound disk. An in-cluster request verified a stored redirect and the origin restriction. Teardown removed the disk, cluster and network. |
-| Next live run | Verify the parent-driven lifecycle, B and rollback with traffic. Exercise the independent [Cloud Run rollout](cloud-run.md). |
+| Next live run | Verify the parent-driven lifecycle, both services, A → B → A with traffic and a fresh-checkout recovery. Check the optional tracking path separately. Exercise the independent [Cloud Run rollout](cloud-run.md). |

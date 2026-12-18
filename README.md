@@ -1,86 +1,81 @@
 # Kubernetes Delivery Platform
 
-A starter kit for deploying HTTP services on **Google Kubernetes Engine (GKE) Autopilot**. Terraform provisions Google Cloud infrastructure. Argo CD uses App of Apps to coordinate network policy and application delivery. One Helm chart supports a stateless service and a Go API backed by PostgreSQL.
+Deploy HTTP services to a dedicated **GKE Autopilot** cluster. Terraform provisions Google Cloud infrastructure, Helm installs Argo CD, and one parent Application deploys the services and their network policies. Start with a stateless service, add the [Go URL shortener](https://github.com/WarriorIcon/go-url-shortener) with PostgreSQL, or bring your own image.
 
-[Preview locally](#quick-start) · [Deploy to Google Cloud](docs/google-cloud.md) · [Bring your own service](docs/delivery.md#bring-your-own-service) · [Explore multi-cluster delivery](examples/fleet/)
-
-## From source to a running service
-
-The Go example uses two repositories. The [application repository](https://github.com/WarriorIcon/go-url-shortener) builds the image. This repository selects an immutable image digest, defines who can reach the service and controls when it rolls out.
+[Preview locally](#quick-start) · [Deploy on GKE](docs/google-cloud.md) · [Add a service](docs/delivery.md#bring-your-own-service) · [Promote an image](docs/promotion.md) · [Use Cloud Run](docs/cloud-run.md)
 
 ```mermaid
-flowchart TD
-    A["GitHub · go-url-shortener"] --> B["GitHub Actions<br/>Build, scan and publish"]
-    B --> C["GitHub Container Registry<br/>ghcr.io/warrioricon/go-url-shortener"]
-    D["GitHub · kubernetes-delivery-platform<br/>Reviewed commit and image digest"] --> E["Argo CD · kdp-root<br/>App of Apps"]
-    E --> F["network-policy<br/>Kustomize ingress rules"]
-    E --> G["url-shortener<br/>Helm release settings"]
-    F -->|Allow selected pods| H["GKE Autopilot<br/>Service, Deployment and autoscaler"]
-    G -->|Reconcile| H
-    C -->|Pull by SHA-256 digest| H
-    H -->|PostgreSQL over TLS| I["PostgreSQL StatefulSet<br/>Persistent Disk"]
+flowchart LR
+    TF["Terraform"] --> VPC["Google Cloud<br/>VPC + Cloud NAT"]
+    VPC --> GKE["GKE Autopilot"]
+    GKE --> Helm["Helm installs Argo CD"]
+    Git["Platform repository<br/>Pinned Git commit"] --> Root["Argo CD<br/>kdp-root"]
+    Helm --> Root
+    Root --> Policies["Kustomize<br/>NetworkPolicies"]
+    Root --> Apps["Helm chart<br/>HTTP services"]
+    Apps --> Pods["Ready pods"]
+    Policies -->|Control ingress| Pods
 ```
-
-Publishing an image leaves the running service unchanged. The operator approves the desired release. Argo CD reconciles the Kubernetes resources, and Kubernetes replaces the pods as the new replicas become ready.
 
 ## Quick start
 
-Render the Kubernetes resources and compare two releases on Linux or WSL. You need Bash, Git, GNU Make, Python 3.10+ with PyYAML, Helm 4 and kubectl. No cloud account is required.
+Preview the exact manifests on Linux or WSL with Git, Bash, GNU Make, Helm 4, kubectl and Python 3.10+ with PyYAML. These commands work without cloud credentials.
 
 ```bash
 git clone https://github.com/WarriorIcon/kubernetes-delivery-platform.git
 cd kubernetes-delivery-platform
 make preview
 make compare
+make tree WORKLOAD=url-shortener EXTRA_APPS=http-service
 ```
 
-| Example | What changes between releases | Inspect locally |
-| --- | --- | --- |
-| [HTTP starter](deploy/applications/http-service/) | Switch between two versions of Google's `hello-app` by image digest. | `make compare` |
-| [Go URL shortener](deploy/applications/url-shortener/) | Allow a second destination while keeping the same image and database. | `make compare WORKLOAD=url-shortener` |
+- **preview** renders a Service, Deployment, autoscaler and ingress rules. It checks resource requests against namespace quota before provisioning.
+- **compare** shows the change from release A to B. The stateless example changes the image digest.
+- **tree** renders the Argo CD children. The example above shows two services with separate ingress policies.
 
 ## Run a dev environment
 
-Complete the [one-time Google Cloud setup](docs/google-cloud.md#new-project) on a published revision. Live resources incur charges. Choose one workload per environment.
+Complete [one-time project setup](docs/google-cloud.md#new-project) with a private `terraform.tfvars` and `make dev-bootstrap`. The live workflow uses a published commit. **Compute, networking and storage can incur charges.**
 
-| Operation | Command |
+| Goal | Command |
 | --- | --- |
-| Provision GKE and deploy the HTTP starter | `make dev-up` |
-| Or provision GKE with the Go API and PostgreSQL | `make dev-up WORKLOAD=url-shortener` |
-| Inspect cloud resources and the running workload | `make dev-status` |
-| Roll out the candidate or restore the base release | `make promote` · `make rollback` |
-| Remove the workload, its data, the cluster and its network | `make dev-down` |
+| Create the cluster and deploy the HTTP starter | `make dev-up` |
+| Or start both services with disposable PostgreSQL | `make dev-up WORKLOAD=url-shortener EXTRA_APPS=http-service` |
+| See the cluster, Applications and pods | `make dev-status` |
+| Roll out B on the primary service, then restore A | `make promote` then `make rollback` |
+| Reconnect from another checkout | [`make dev-recover`](docs/google-cloud.md#reconnect-after-an-interruption) with the original selection |
+| Remove the services, database disk, cluster and VPC | `make dev-down` |
 
-Terraform plans remain visible for approval. **Teardown deletes the example database and disk.** It preserves the project, budget, state bucket and GKE foundation for the next build. [Review the cleanup sequence](docs/google-cloud.md#retire-dev-compute).
+Review the Terraform plans and approve the target project before applying. The workflow connects to GKE, applies namespace controls, installs Argo CD, waits for ingress rules and checks the rollout. The [teardown](docs/google-cloud.md#retire-dev-compute) retains the project, budget, foundation and state bucket for reuse.
 
-## How the infrastructure fits together
+## From a container image to a deployment
 
 ```mermaid
 flowchart TD
-    Bootstrap["Terraform bootstrap<br/>GCP project, budget and versioned GCS state"]
-    Bootstrap --> Foundation["GKE foundation<br/>Service APIs, node identity and IAM"]
-    Foundation --> Network["Dedicated VPC<br/>Subnet, Cloud Router and Cloud NAT"]
-    Network --> GKE["Regional GKE Autopilot<br/>Private nodes and DNS control plane access"]
-    GKE --> Baseline["Kustomize<br/>Namespaces, accounts, quotas and default deny"]
-    Baseline --> Argo["Helm installs Argo CD<br/>Register the root Application"]
-    Bootstrap --> Run["Cloud Run · independent Terraform target<br/>IAM access and revision traffic splits"]
+    App["Go URL shortener repository"] --> CI["GitHub Actions<br/>Build, test and scan"]
+    CI --> GHCR["GitHub Container Registry<br/>ghcr.io/warrioricon/go-url-shortener"]
+    GHCR --> Verify["Anonymous pull and acceptance test"]
+    Verify -->|Opt-in promotion| PR["Platform repository<br/>Dev digest pull request"]
+    PR -->|Merge| File["dev-image.yaml"]
+    File --> Set["Argo CD ApplicationSet"]
+    Set --> API["URL shortener Deployment"]
+    GHCR -->|Pull by digest| API
+    API -->|TLS| DB["PostgreSQL StatefulSet<br/>Persistent Disk"]
+    File -.->|Separate approval| Prod["Production digest proposal"]
 ```
 
-The [Cloud Run path](docs/cloud-run.md) deploys a stateless container independently of GKE. The [fleet examples](examples/fleet/) show how a central Argo CD installation can select registered clusters with ApplicationSet.
+The default deployment pins the chart, configuration and images. [Enable image tracking](docs/promotion.md) to let the Go service follow a reviewed dev digest while the chart and permissions stay pinned. Production promotion opens a separate PR. GitHub Actions has no credentials for Google Cloud.
 
 ## Where to make a change
 
-| Decision | Source |
+| Change | Start here |
 | --- | --- |
-| Project, budget or state | [Project inputs](infra/bootstrap/dev/terraform.tfvars.example) · [Budget](infra/bootstrap/dev/budget.tf) · [GCS bucket](infra/bootstrap/dev/state_bucket.tf) |
-| APIs and identities | [APIs](infra/live/dev/foundation/apis.tf) · [Service accounts](infra/live/dev/foundation/service_accounts.tf) · [IAM](infra/live/dev/foundation/iam.tf) |
-| Cluster and network | [GKE configuration](infra/live/dev/cluster/gke.tf) · [Cluster module](infra/modules/gke-cluster/gke_cluster.tf) · [VPC](infra/modules/network/vpc.tf) · [Subnets](infra/modules/network/subnets.tf) · [NAT](infra/modules/network/nat.tf) |
-| Image, port, probes and environment | [HTTP values](deploy/applications/http-service/values.yaml) · [Go values](deploy/applications/url-shortener/values.yaml) |
-| Rollout, routing and scaling | [Deployment](deploy/charts/http-service/templates/deployment.yaml) · [Service](deploy/charts/http-service/templates/service.yaml) · [HPA](deploy/charts/http-service/templates/hpa.yaml) |
-| Namespace defaults | [Service accounts](deploy/kubernetes-baseline/namespaces/base/service-accounts.yaml) · [Quotas](deploy/kubernetes-baseline/namespaces/base/quota.yaml) · [Default deny](deploy/kubernetes-baseline/namespaces/base/default-deny.yaml) |
-| Allowed traffic | [Shared ingress rule](deploy/kubernetes-baseline/network-policies/base/client-to-http.yaml) · [Workload rules](deploy/kubernetes-baseline/network-policies/overlays/) · [PostgreSQL access](deploy/kubernetes-baseline/network-policies/overlays/url-shortener/postgres.yaml) |
-| Argo CD ownership | [Root Application](deploy/argocd/root-application.yaml) · [Child Applications](deploy/argocd/root/templates/applications.yaml) · [Delivery permissions](deploy/argocd/project.yaml) |
-| Database and schema | [PostgreSQL](deploy/database/postgres.yaml) · [Migration Job](deploy/applications/url-shortener/migrate.yaml) |
-| Operator workflow and CI | [Makefile](Makefile) · [Dev lifecycle](scripts/dev.sh) · [GitHub Actions validation](.github/workflows/validate.yml) |
+| Deploy your container | [Service values](deploy/applications/http-service/values.yaml) and [allowed callers](deploy/kubernetes-baseline/network-policies/overlays/http-service/) |
+| Change rollout or scaling | [Rolling update and probes](deploy/charts/http-service/templates/deployment.yaml) · [HPA](deploy/charts/http-service/templates/hpa.yaml) |
+| Understand App of Apps | [Parent](deploy/argocd/root-application.yaml) · [Children](deploy/argocd/root/templates/applications.yaml) · [Service template](deploy/argocd/root/templates/_service.tpl) |
+| Set security boundaries | [Namespace baseline](deploy/kubernetes-baseline/namespaces/) · [Argo CD projects and access](deploy/argocd/) |
+| Find the database | [PostgreSQL](deploy/database/postgres.yaml) · [Schema initialization](deploy/applications/url-shortener/migrate.yaml) |
+| Configure Google Cloud | [Project and state](infra/bootstrap/dev/) · [APIs and IAM](infra/live/dev/foundation/) · [GKE](infra/live/dev/cluster/gke.tf) · [Network](infra/modules/network/) |
+| Follow a command | [Makefile](Makefile) · [Dev lifecycle](scripts/dev.sh) · [CI checks](.github/workflows/validate.yml) |
 
-[Observe a rollout](docs/delivery.md#watch-in-the-dashboard) · [Trace pod connectivity](docs/delivery.md#network-policies) · [Inspect scaling](docs/delivery.md#inspect-scaling) · [Run the tests](docs/delivery.md#verification-record)
+[Deployment and rollback](docs/delivery.md) · [Canary and blue-green examples](examples/rollouts/) · [Multi-cluster examples](examples/fleet/) · [Verification record](docs/delivery.md#verification-record)

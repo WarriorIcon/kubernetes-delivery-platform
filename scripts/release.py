@@ -1,7 +1,10 @@
 """Verify the public release and prepare the private Argo CD root Application."""
 
+from functools import lru_cache
 from hashlib import sha256
+from copy import deepcopy
 import http.client
+import math
 import json
 import os
 from pathlib import Path
@@ -9,6 +12,7 @@ import re
 import stat
 import sys
 import subprocess
+import tempfile
 import time
 from urllib.parse import urlencode
 
@@ -108,20 +112,12 @@ def _runtime(root):
 
 def app_dir(workload):
     if (not isinstance(workload, str) or not NAME.fullmatch(workload)
-            or workload in {"kdp-root", "network-policy", "probe", "http-client", "kubernetes"}):
+            or workload.startswith("net-") or workload in {"dev-image", "kdp-root", "network-policy", "probe", "http-client", "kubernetes"}):
         raise SystemExit("Use an application DNS label starting with a letter, up to 53 characters.")
     return f"deploy/applications/{workload}"
 
 
-def value_files(workload, phase):
-    directory = "../../applications/" + workload
-    files = [directory + "/values.yaml"]
-    if phase == "b":
-        files.append(directory + "/release-b.yaml")
-    return files
-
-
-def _binding(root, repo, workload):
+def _binding(root, repo, workload, extras=(), track=False):
     if not isinstance(repo, str) or not REPO.fullmatch(repo):
         raise SystemExit("Use a public https://github.com/OWNER/REPOSITORY.git URL.")
     app = root.parent / app_dir(workload)
@@ -134,6 +130,11 @@ def _binding(root, repo, workload):
             raise ValueError
         values = yaml.safe_load(_read(app / "values.yaml"))
         candidate = app / "release-b.yaml"
+        if track:
+            selected = yaml.safe_load(_read(app / "dev-image.yaml"))
+            if (set(selected) != {"image"} or not IMAGE.fullmatch(selected["image"])
+                    or selected["image"].split("@")[0] != values["image"].split("@")[0]):
+                raise ValueError
         overlay = yaml.safe_load(_read(candidate)) if candidate.exists() else {}
         image = values["image"]
         other = overlay.get("image", image)
@@ -145,8 +146,27 @@ def _binding(root, repo, workload):
             raise ValueError
     except (OSError, ValueError, KeyError, TypeError, AttributeError, yaml.YAMLError, subprocess.CalledProcessError):
         raise SystemExit("Check the Git revision, application values, pinned images and optional migration policy.") from None
-    return {"repo": repo, "workload": workload, "revision": revision, "postgres": postgres,
-            "image": image, "candidate": other if candidate.exists() else None}
+    result = {"repo": repo, "workload": workload, "revision": revision, "postgres": postgres,
+              "image": image, "candidate": other if candidate.exists() and not track else None}
+    if track:
+        result["tracked"] = selected["image"]
+    if extras:
+        more = {}
+        for name in extras:
+            sibling = _binding(root, repo, name)
+            if name in more or name == workload or sibling["postgres"] or sibling["revision"] != revision:
+                raise SystemExit("Use unique names. Only the primary service may use PostgreSQL.")
+            more[name] = sibling["image"]
+        result["additional"] = more
+    return result
+
+
+def services(lock):
+    return [lock["workload"], *lock.get("additional", {})]
+
+
+def rebind(root, lock):
+    return _binding(root, lock["repo"], lock["workload"], lock.get("additional", {}), "tracked" in lock)
 
 
 def sources(root, data):
@@ -154,7 +174,11 @@ def sources(root, data):
     workload = data["workload"]
     directory = app_dir(workload)
     paths = [f"{directory}/values.yaml", "deploy/argocd/root/Chart.yaml",
-             "deploy/argocd/root/templates/applications.yaml"]
+             "deploy/argocd/root/templates/applications.yaml", "deploy/argocd/root/templates/_service.tpl"]
+    for name in data.get("additional", {}):
+        paths += [f"{app_dir(name)}/values.yaml", f"{OVERLAYS}/{name}/kustomization.yaml"]
+    if "tracked" in data:
+        paths.append(f"{directory}/dev-image.yaml")
     if data["candidate"]:
         paths.append(f"{directory}/release-b.yaml")
     paths += [f"{CHART}/{f}" for f in ("Chart.yaml", "values.yaml", "values.schema.json",
@@ -167,25 +191,29 @@ def sources(root, data):
     return paths
 
 
-def load(root: Path):
+def load(root: Path, *, recovery=False):
     """Read the private release lock without contacting the registry."""
-    path = _runtime(root) / "release.json"
+    path = _runtime(root) / ("recovery.json" if recovery else "release.json")
+    if recovery and not path.exists() and not path.is_symlink():
+        path = path.with_name("bare.json")
     try:
         data = json.loads(_read(path))
         if os.name == "posix" and stat.S_IMODE(path.stat().st_mode) != 0o600:
             raise ValueError
         if (not isinstance(data, dict) or not isinstance(data.get("postgres"), bool)
-                or data != _binding(root, data["repo"], data["workload"])):
+                or data != rebind(root, data)):
             raise ValueError
         return data
-    except (OSError, ValueError, KeyError, RecursionError):
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
         raise SystemExit("Missing or invalid private release.json. Check the reviewed revision and run make release-ready.") from None
 
 
-def prepare(root: Path, repo: str, workload="http-service"):
+def prepare(root: Path, repo: str, workload="http-service", extras=(), track=False):
     """Check anonymous access before exclusively creating the private release lock."""
-    data = _binding(root, repo, workload)
+    data = _binding(root, repo, workload, extras, track)
     path = _runtime(root) / "release.json"
+    if (path.parent / "recovery.json").exists() and load(root, recovery=True) != data:
+        raise SystemExit("This checkout is recovering a different deployment.")
     if (path.exists() or path.is_symlink()) and load(root) != data:
         raise SystemExit("This run is already bound to a different release.")
     if "SSLKEYLOGFILE" in os.environ:
@@ -199,25 +227,45 @@ def prepare(root: Path, repo: str, workload="http-service"):
     except (OSError, ValueError, http.client.HTTPException):
         raise SystemExit("Check that the workload and its network policies match the published GitHub commit at HEAD.") from None
     try:
-        for ref in {data["image"], data["candidate"]}:
+        for ref in {data["image"], data["candidate"], data.get("tracked"), *data.get("additional", {}).values()}:
             if ref and ref.startswith("ghcr.io/"):
                 package, digest = ref.removeprefix("ghcr.io/").split("@")
                 _verify_image(package, digest)
     except (OSError, ValueError, KeyError, TypeError, RecursionError, http.client.HTTPException):
         raise SystemExit("Cannot verify the public GHCR manifest. Check visibility, digest and Linux amd64 support.") from None
 
-    if _binding(root, repo, workload) != data:
+    if rebind(root, data) != data:
         raise SystemExit("HEAD changed during release verification. Review the new commit and retry.")
+    return save(root, data)
+
+
+def save(root, data, *, recovery=False):
+    path = _runtime(root) / ("recovery.json" if recovery else "release.json")
     try:
         with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as stream:
             json.dump(data, stream, indent=2)
             stream.write("\n")
     except FileExistsError:
-        if load(root) != data:
+        if load(root, recovery=recovery) != data:
             raise SystemExit("This run is already bound to a different release.")
     except OSError:
         raise SystemExit("Could not create the private release lock.") from None
     return data
+
+
+def remember_bare_cluster(root, data):
+    """Keep status and teardown available without locking an empty cluster to a service."""
+    directory = _runtime(root)
+    for name in ("release.json", "recovery.json"):
+        path = directory / name
+        if path.exists() or path.is_symlink():
+            if load(root, recovery=name == "recovery.json") != data:
+                raise SystemExit("Check the service selection against the existing release.")
+            return
+    with tempfile.NamedTemporaryFile(mode="w", dir=directory, delete=False) as stream:
+        json.dump(data, stream, indent=2)
+        stream.write("\n")
+    os.replace(stream.name, directory / "bare.json")
 
 
 def guarded_patch(app, expected, path, value):
@@ -231,50 +279,52 @@ def guarded_patch(app, expected, path, value):
     ]
 
 
-def check_update(root, lock, other):
-    """Check both directions from the trusted checkout before accepting any new code."""
-    if not re.fullmatch(r"[0-9a-f]{40}", other):
-        raise SystemExit("Use a full Git commit SHA.")
-    directory = app_dir(lock["workload"])
-    allowed = {f"{directory}/release-b.yaml"}
-    if not lock["postgres"]:
-        allowed.add(f"{directory}/values.yaml")
-    git = ["git", "--no-replace-objects"]
-    try:
-        changed = subprocess.check_output(
-            [*git, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only",
-             lock["revision"], other, "--"], cwd=root.parent, text=True,
-        ).splitlines()
-        if not changed or not set(changed) <= allowed:
-            raise ValueError
-        # Reject symlinks, executable values and a missing primary values file.
-        entries = subprocess.check_output(
-            [*git, "ls-tree", other, "--", directory + "/values.yaml", directory + "/release-b.yaml"],
-            cwd=root.parent, text=True,
-        ).splitlines()
-        if (not any(row.endswith("\t" + directory + "/values.yaml") for row in entries)
-                or not all(row.startswith("100644 blob ") for row in entries)):
-            raise ValueError
-    except (subprocess.CalledProcessError, ValueError):
-        raise SystemExit("Expected only application values changes. Check the commit range and migration.") from None
-
-
 def root_source(lock, phase):
-    """One parent controls both children. The network must converge before the workload."""
+    """Helm owns the child manifests. The operator supplies only reviewed inputs."""
     if phase not in ("network", "a", "b") or (phase == "b" and not lock["candidate"]):
         raise SystemExit("The selected phase is unavailable in this release.")
-    source = Path(__file__).resolve().parents[1] / "deploy/argocd"
-    common = {"repoURL": lock["repo"], "targetRevision": lock["revision"]}
-    workload = lock["workload"]
-    network = yaml.safe_load(_read(source / "network-application.yaml"))
-    network["spec"]["source"] = {**common, "path": f"{OVERLAYS}/{workload}"}
-    children = {"network": network}
-    if phase != "network":
-        app = yaml.safe_load(_read(source / "application.yaml"))
-        app["metadata"].update(name=workload, labels={"app.kubernetes.io/managed-by": "kdp-bootstrap"})
-        app["spec"]["source"] = {**common, "path": CHART, "helm": {"valueFiles": value_files(workload, phase)}}
-        children["workload"] = app
-    return {**common, "path": "deploy/argocd/root", "helm": {"valuesObject": children}}
+    values = {"primary": lock["workload"], "phase": phase, "repository": lock["repo"],
+              "revision": lock["revision"], "additional": services(lock)[1:]}
+    if "tracked" in lock:
+        values["imageRepository"] = lock["image"].split("@")[0]
+    return {"repoURL": lock["repo"], "targetRevision": lock["revision"],
+            "path": "deploy/argocd/root", "helm": {"valuesObject": values}}
+
+
+@lru_cache(maxsize=8)
+def _render(values):
+    chart = Path(__file__).resolve().parents[1] / "deploy/argocd/root"
+    result = subprocess.run(["helm", "template", "kdp-root", str(chart), "-n", "argocd", "-f", "-"],
+                            input=values, text=True, stdout=subprocess.PIPE, check=True)
+    return list(yaml.safe_load_all(result.stdout))
+
+
+def children(source):
+    return _render(json.dumps(source["helm"]["valuesObject"]))
+
+
+def expected_sources(parent, actual):
+    """Only the image digest may vary for a generated Application."""
+    expected = {"kdp-root": parent}
+    for child in children(parent):
+        if child["kind"] == "ApplicationSet":
+            child = child["spec"]["template"]
+            name = child["metadata"]["name"]
+            if name not in actual:
+                continue
+            try:
+                image = actual[name]["helm"]["parameters"][0]["value"]
+                if not isinstance(image, str):
+                    raise ValueError
+            except (TypeError, KeyError, IndexError, ValueError):
+                raise SystemExit("Check the generated image parameter.") from None
+            ref = IMAGE.fullmatch(image)
+            if not ref or ref[1] != parent["helm"]["valuesObject"]["imageRepository"]:
+                raise SystemExit("Unexpected repository or digest for the generated Application.")
+            child = deepcopy(child)
+            child["spec"]["source"]["helm"]["parameters"][0]["value"] = image
+        expected[child["metadata"]["name"]] = child["spec"]["source"]
+    return expected
 
 
 def verify_sync(lock, phase, items):
@@ -291,9 +341,9 @@ def verify_sync(lock, phase, items):
     else:
         raise SystemExit("The root Application does not select the expected release.")
 
-    expected = {"kdp-root": parent}
-    for child in parent["helm"]["valuesObject"].values():
-        expected[child["metadata"]["name"]] = child["spec"]["source"]
+    expected = expected_sources(parent, {name: app["spec"]["source"] for name, app in apps.items()})
+    if selected != "network" and lock["workload"] not in expected:
+        raise SystemExit("Missing generated Application.")
     if apps.keys() != expected.keys() or len(items) != len(expected):
         raise SystemExit("Check the Applications managed by kdp-root.")
     for name, source in expected.items():
@@ -308,14 +358,6 @@ def verify_sync(lock, phase, items):
                 or (name != "kdp-root" and status.get("health", {}).get("status") != "Healthy")):
             raise SystemExit(f"Check {name}. Expected the reconciled {selected} release with no active sync.")
     return selected
-
-
-def revision_patch(root, lock, previous):
-    """Move the parent and both child Git sources together after a values-only review."""
-    check_update(root, lock, previous)
-    parent = yaml.safe_load(_read(_runtime(root) / "argo-install/root.yaml"))
-    expected = root_source({**lock, "revision": previous}, "a")
-    return guarded_patch(parent, expected, "/spec/source", root_source(lock, "a"))
 
 
 def stage_argo(root, lock, *, check=False):
@@ -339,18 +381,27 @@ def stage_argo(root, lock, *, check=False):
     initial = root_source(lock, "network")
     parent = yaml.safe_load(_read(source / "root-application.yaml"))
     parent["spec"]["source"] = initial
-    children = root_source(lock, "a")["helm"]["valuesObject"]
-    app, network = children["workload"], children["network"]
     cluster = yaml.safe_load(_read(source / "cluster.yaml"))
-    objects = {"cluster.yaml": cluster, "root.yaml": parent,
-               "application.yaml": app, "network-application.yaml": network}
+    objects = {"cluster.yaml": cluster, "root.yaml": parent}
+    for child in children(root_source(lock, "a")):
+        name = child["metadata"]["name"]
+        objects[f"child-{name}.yaml"] = child
+    # Limit updates to the exact ingress names rendered by these overlays.
+    access = list(yaml.safe_load_all(_read(source / "network-access.yaml")))
+    role = next(o for o in access if o["kind"] == "Role" and o["metadata"]["name"] == "network-policy-reconciler")
+    rule, = (r for r in role["rules"] if "resourceNames" in r)
+    rule["resourceNames"].extend(name + "-client-to-http" for name in services(lock)[1:])
+    files["network-access.yaml"] = yaml.safe_dump_all(access, sort_keys=False).encode()
     for name in ("root-project.yaml", "network-project.yaml", "project.yaml"):
         obj = yaml.safe_load(_read(source / name))
         obj["spec"]["sourceRepos"] = [lock["repo"]]
         objects[name] = obj
+    if "tracked" in lock:
+        objects["root-project.yaml"]["spec"]["namespaceResourceWhitelist"].append(
+            {"group": "argoproj.io", "kind": "ApplicationSet"})
     if lock["postgres"]:
         objects["network-project.yaml"]["spec"]["destinations"].append(
-            {**app["spec"]["destination"], "namespace": "data-dev"}
+            {"server": "https://kubernetes.default.svc", "namespace": "data-dev"}
         )
         cluster["stringData"]["namespaces"] += ",data-dev"
 
@@ -367,6 +418,8 @@ def stage_argo(root, lock, *, check=False):
     # A rerun may complete interrupted preparation, but never overwrite an operator's changes.
     if not lock["candidate"] and any((cache / name).exists() for name in ("promote.yaml", "rollback.yaml")):
         raise SystemExit("Stale candidate patches in the private release directory.")
+    if {p.name for p in cache.glob("child-*.yaml")} - files.keys():
+        raise SystemExit("Unexpected child manifests. Inspect the release directory.")
     if check:
         if any(_read(cache / name) != body for name, body in files.items()):
             raise SystemExit("Unexpected Argo CD inputs. Inspect the release before continuing.")
@@ -383,14 +436,74 @@ def stage_argo(root, lock, *, check=False):
     print("Review the cluster, projects, parent and child Applications, and release patches in", cache)
 
 
+def preview(root, lock):
+    """Check rendered releases against namespace quota before any provisioning."""
+    base = root.parent / "deploy"
+    quota = yaml.safe_load((base / "kubernetes-baseline/namespaces/base/quota.yaml").read_text())["spec"]["hard"]
+    capacity = [int(quota["pods"]), 1000 * int(quota["requests.cpu"]), 1024 * int(quota["requests.memory"][:-2])]
+    totals = [0, 0, 0]
+    for name in services(lock):
+        directory = base / "applications" / name
+        cmd = ["helm", "template", name, CHART, "-n", "app-dev", "-f", str(directory / "values.yaml")]
+        if name == lock["workload"] and "tracked" in lock:
+            cmd.extend(["-f", str(directory / "dev-image.yaml")])
+        peak = [0, 0, 0]
+        for phase in ("a", "b"):
+            if phase == "b":
+                if name != lock["workload"] or not lock["candidate"]:
+                    continue
+                cmd.extend(["-f", str(directory / "release-b.yaml")])
+            rendered = subprocess.check_output(cmd, text=True)
+            objects = {obj["kind"]: obj["spec"] for obj in yaml.safe_load_all(rendered)}
+            spec = objects["Deployment"]
+            # Allow a complete previous ReplicaSet to drain alongside one surge.
+            count = 2 * objects["HorizontalPodAutoscaler"]["maxReplicas"] + spec["strategy"]["rollingUpdate"]["maxSurge"]
+            pod, = spec["template"]["spec"]["containers"]
+            req = pod["resources"]["requests"]
+            cpu, memory = int(req["cpu"][:-1]), int(req["memory"][:-2])
+            # General-purpose Autopilot bursting minimums and CPU:RAM ratio.
+            cpu = max(cpu, 50, math.ceil(memory * 1000 / (1024 * 6.5)))
+            memory = max(memory, 52, math.ceil(cpu * 1024 / 1000))
+            for i, amount in enumerate((count, count * cpu, count * memory)):
+                peak[i] = max(peak[i], amount)
+            if phase == "a":
+                print(rendered, end="")
+        probe = directory / "probe/pod.yaml"
+        client = yaml.safe_load((probe if probe.is_file() else base / "checks/http-client.yaml").read_text())
+        request = client["spec"]["containers"][0]["resources"]["requests"]
+        for i, extra in enumerate((1, int(request["cpu"][:-1]), int(request["memory"][:-2]))):
+            totals[i] += peak[i] + extra
+        policies = subprocess.check_output(["kubectl", "kustomize", f"{OVERLAYS}/{name}"], text=True)
+        for policy in yaml.safe_load_all(policies):
+            if name != lock["workload"]:
+                policy["metadata"]["name"] = name + "-" + policy["metadata"]["name"]
+            print("---")
+            print(yaml.safe_dump(policy, sort_keys=False), end="")
+    if any(used > limit for used, limit in zip(totals, capacity)):
+        raise SystemExit("app-dev needs %d pods, %dm CPU, %dMi memory. Quota allows %d pods, %dm CPU, %dMi memory."
+                         % (*totals, *capacity))
+
+
 if __name__ == "__main__":
     os.umask(0o077)
     root = Path(__file__).resolve().parents[1] / "infra"
-    repin = len(sys.argv) == 3 and sys.argv[1] == "--repin"
-    preflight = len(sys.argv) == 3 and sys.argv[1] == "--check-update"
+    workload = os.environ.get("WORKLOAD", "http-service")
+    extras = os.environ["EXTRA_APPS"].split(",") if os.getenv("EXTRA_APPS") else ()
+    track = os.getenv("TRACK_DEV", "false")
+    repo = os.environ.get("GITOPS_REPO", DEFAULT_REPO)
+    if track not in ("true", "false"):
+        sys.exit("TRACK_DEV must be true or false.")
+    if sys.argv[1:] in (["--preview"], ["--tree"]):
+        data = _binding(root, repo, workload, extras, track == "true")
+        if sys.argv[1] == "--tree":
+            print(yaml.safe_dump_all(children(root_source(data, "a")), sort_keys=False), end="")
+        else:
+            preview(root, data)
+        sys.exit()
+    restoring = len(sys.argv) == 3 and sys.argv[1] in ("--restore", "--restore-bare")
     sync = len(sys.argv) == 3 and sys.argv[1] == "--verify-sync" and sys.argv[2] in ("current", "a", "b")
-    if not repin and not preflight and not sync and sys.argv[1:] not in ([], ["--check"]):
-        sys.exit("Usage: release.py [--check | --verify-sync current|a|b | --check-update NEW_SHA | --repin OLD_SHA]")
+    if not sync and not restoring and sys.argv[1:] not in ([], ["--check"], ["--describe"]):
+        sys.exit("Usage: release.py [--check | --verify-sync current|a|b]")
     check = bool(sys.argv[1:])
     changed = subprocess.run(
         ["git", "status", "--porcelain", "--untracked-files=all", "--", "infra", "deploy"],
@@ -398,9 +511,27 @@ if __name__ == "__main__":
     )
     if changed.returncode or changed.stdout:
         sys.exit("Use infra/ and deploy/ from the reviewed public commit. Check git status.")
-    lock = load(root) if check else prepare(
-        root, os.environ.get("GITOPS_REPO", DEFAULT_REPO), os.environ.get("WORKLOAD", "http-service"),
-    )
+    # Recovery needs no registry, GitHub or chart download. Never authorize a deployment with this record.
+    if restoring or sys.argv[1:] == ["--describe"]:
+        data = _binding(root, repo, workload, extras, track == "true")
+        fingerprint = sha256((json.dumps(data, indent=2) + "\n").encode()).hexdigest()
+        if (_runtime(root) / "release.json").exists() and load(root) != data:
+            sys.exit("Check the service selection against the existing release.")
+        if restoring:
+            if fingerprint != sys.argv[2]:
+                sys.exit("The candidate changed during recovery.")
+            if sys.argv[1] == "--restore-bare":
+                remember_bare_cluster(root, data)
+            else:
+                save(root, data, recovery=True)
+        else:
+            print(workload, "postgres" if data["postgres"] else "stateless", ",".join(extras) or "-", fingerprint)
+        sys.exit()
+    if sys.argv[1:] == ["--check"] and not (_runtime(root) / "release.json").exists():
+        lock = load(root, recovery=True)
+        print(lock["workload"], "postgres" if lock["postgres"] else "stateless", ",".join(services(lock)[1:]))
+        sys.exit()
+    lock = load(root) if check else prepare(root, repo, workload, extras, track == "true")
     try:
         stage_argo(root, lock, check=check)
     except (OSError, ValueError, KeyError, yaml.YAMLError, http.client.HTTPException):
@@ -409,15 +540,10 @@ if __name__ == "__main__":
     if sync:
         try:
             selected = verify_sync(lock, sys.argv[2], json.load(sys.stdin)["items"])
-        except (KeyError, ValueError, TypeError, AttributeError):
+        except (KeyError, ValueError, TypeError, IndexError, AttributeError):
             sys.exit("Missing or incomplete Argo CD Application status.")
         print(f"Verified kdp-root and its children at {lock['revision']} (release {selected}).")
-    elif preflight:
-        check_update(root, lock, sys.argv[2])
-        print("Verified values-only change for", workload, sys.argv[2])
-    elif repin:
-        print(json.dumps(revision_patch(root, lock, sys.argv[2])))
     elif check:
-        print(workload, "postgres" if lock["postgres"] else "stateless")
+        print(workload, "postgres" if lock["postgres"] else "stateless", ",".join(services(lock)[1:]))
     else:
         print("Verified", lock["repo"], lock["revision"], workload, lock["image"])

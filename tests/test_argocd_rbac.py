@@ -47,6 +47,7 @@ class ArgoAccessTests(unittest.TestCase):
             "argocd-application-controller": {
                 **{(*res, ()): reconcile if res in managed else READ for res in visible},
                 ("argoproj.io", "applications", ()): {"list", "watch"},
+                ("argoproj.io", "applicationsets", ()): {"list", "watch"},
             },
         })
 
@@ -69,7 +70,7 @@ class ArgoAccessTests(unittest.TestCase):
                 if namespace == "data-dev":
                     kinds = {("", "services"), ("", "pods"), ("apps", "deployments"),
                              ("apps", "replicasets"), ("autoscaling", "horizontalpodautoscalers"),
-                             ("argoproj.io", "applications")}
+                             ("argoproj.io", "applications"), ("argoproj.io", "applicationsets")}
                     cache = {(*kind, ()): {"list", "watch"} for kind in kinds}
                 self.assertEqual(self.grants(filename, namespace), {
                     "argocd-server": {policies: READ, **(

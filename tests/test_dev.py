@@ -36,17 +36,76 @@ class OperatorTests(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     dev.check_recovery_target(PROJECT, BUCKET)
 
-    def test_recovery_allows_only_known_network_resources_in_this_project(self):
-        before = {"project": PROJECT, "name": "kdp-dev-vpc"}
-        item = {"address": "module.network.google_compute_network.cluster",
-                "change": {"actions": ["delete"], "before": before}}
-        dev.check_network_deletions([item], PROJECT)
-        for change in (dict(item, address="module.gke.google_container_cluster.this"),
-                       dict(item, change={"actions": ["create"], "before": before}),
-                       dict(item, change={"actions": ["delete"], "before": dict(before, project="another")}),
-                       dict(item, change={"actions": ["delete"], "before": dict(before, name="foreign")})):
+    @patch("scripts.dev.check_backend")
+    @patch("scripts.dev.inputs", return_value={"project_id": PROJECT, "node_service_account": "worker"})
+    @patch("scripts.dev.subprocess.check_output")
+    @patch("scripts.dev.check_recovery_target")
+    @patch("scripts.dev.check_platform_retired")
+    @patch("scripts.dev.cluster_settings")
+    def test_saved_destroy_requires_known_addresses_and_prior_identities(self, settings, retired, recovery,
+                                                                        show, inputs, backend):
+        path = self.live / "cluster"
+        (path / "retire.tfplan").touch()
+        (path / "upstream.auto.tfvars.json").write_text(json.dumps(inputs.return_value))
+
+        def deletion(address, name, resource_id, **attributes):
+            before = dict(name=name, id=resource_id, project=PROJECT, **attributes)
+            return {"address": address, "change": {"actions": ["delete"], "before": before}}
+
+        def check(changes, network=False):
+            values = {**inputs.return_value, **settings.return_value}
+            show.return_value = json.dumps({"variables": {k: {"value": v} for k, v in values.items()},
+                                           "resource_changes": changes})
+            dev.check_layer(self.run_dir, "cluster", PROJECT, BUCKET, "retire.tfplan", network_only=network)
+
+        region, zone = "us-east1", "us-east1-b"
+        regional = f"projects/{PROJECT}/regions/{region}"
+        network = [
+            deletion("module.network.google_compute_network.cluster", "kdp-dev-vpc",
+                     f"projects/{PROJECT}/global/networks/kdp-dev-vpc"),
+            deletion("module.network.google_compute_subnetwork.cluster", "kdp-dev-nodes",
+                     f"{regional}/subnetworks/kdp-dev-nodes", region=region),
+            deletion("module.network.google_compute_router.cluster", "kdp-dev-router",
+                     f"{regional}/routers/kdp-dev-router", region=region),
+            deletion("module.network.google_compute_router_nat.outbound", "kdp-dev-nat",
+                     f"{PROJECT}/{region}/kdp-dev-router/kdp-dev-nat", region=region, router="kdp-dev-router"),
+        ]
+        pool = deletion("module.gke.google_container_node_pool.workers[0]", "workers",
+                        f"{PROJECT}/{zone}/kdp-dev/workers", location=zone, cluster="kdp-dev")
+        for autopilot in (True, False):
+            settings.return_value = (dict(mode="autopilot", region=region, zone="us-central1-a",
+                                          machine_type="e2-standard-2", node_count=2)
+                                     if autopilot else dict(GKE, zone=zone))
+            location = region if autopilot else zone
+            cluster = deletion("module.gke.google_container_cluster.this", "kdp-dev",
+                               f"projects/{PROJECT}/locations/{location}/clusters/kdp-dev",
+                               location=location, enable_autopilot=autopilot)
+            full = [*network, cluster] if autopilot else [*network, cluster, pool]
+            check(full)
+            retired.assert_called_once_with(self.run_dir, PROJECT, BUCKET, location)
+            retired.reset_mock()
+            check(network[:2], network=True)
+            recovery.assert_called_once_with(PROJECT, BUCKET)
+            recovery.reset_mock()
             with self.assertRaises(SystemExit):
-                dev.check_network_deletions([change], PROJECT)
+                check(full, network=True)
+            with self.assertRaises(SystemExit):
+                check(network)
+            for partial in (True, False):
+                selected = network if partial else full
+                for item in selected:
+                    before = item["change"]["before"]
+                    for key in tuple(before):
+                        with self.subTest(address=item["address"], field=key, partial=partial):
+                            with patch.dict(before, {key: "other"}), self.assertRaises(SystemExit):
+                                check(selected, network=partial)
+                for extra in [pool, dict(network[0], address="google_compute_address.additional")]:
+                    with self.assertRaises(SystemExit):
+                        check([*selected, extra], network=partial)
+            with patch.dict(cluster["change"], {"actions": ["delete", "create"]}), self.assertRaises(SystemExit):
+                check(full)
+            retired.assert_not_called()
+            recovery.reset_mock()
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -360,7 +419,7 @@ class OperatorTests(unittest.TestCase):
     @patch("scripts.dev.verify_target", return_value=SERVER)
     def test_platform_uses_current_server_without_terraform_inputs(self, verify, output, backend):
         target = dev.platform_target(self.run_dir, PROJECT, BUCKET)
-        verify.assert_called_once_with(str(self.private / "kubeconfig"), PROJECT, ZONE, "kdp-dev")
+        verify.assert_called_once_with(str(self.private / "kubeconfig"), PROJECT, ZONE, "kdp-dev", self.live / "cluster")
         self.assertEqual(target["cluster_server"], SERVER)
         self.assertEqual(target["project_id"], PROJECT)
         self.assertFalse((self.live / "platform").exists())
@@ -388,13 +447,47 @@ class OperatorTests(unittest.TestCase):
     @patch("scripts.cluster_client.Client")
     @patch("scripts.retire.assert_retired")
     def test_cluster_delete_requires_no_namespaces_workloads_or_pv(self, retired, client, target, legacy):
-        for inventory in (["namespace/app-dev"], ["", "pv/data"]):
+        target.return_value = {"location": ZONE}
+        with self.assertRaisesRegex(SystemExit, "locations"):
+            dev.check_platform_retired(self.run_dir, PROJECT, BUCKET, "us-east1")
+        foreign = {"kind": "Deployment", "metadata": {"namespace": "orders", "name": "api"}}
+        for inventory in (["namespace/app-dev"], ["", "pv/data"], ["", "", json.dumps({"items": [foreign]})]):
             client.return_value.side_effect = inventory
             with self.assertRaises(SystemExit):
-                dev.check_platform_retired(self.run_dir, PROJECT, BUCKET)
-        client.return_value.side_effect = ["", ""]
-        dev.check_platform_retired(self.run_dir, PROJECT, BUCKET)
+                dev.check_platform_retired(self.run_dir, PROJECT, BUCKET, ZONE)
+        client.return_value.side_effect = ["", "", '{"items":[]}']
+        dev.check_platform_retired(self.run_dir, PROJECT, BUCKET, ZONE)
         retired.assert_called_with(client.return_value)
+        self.assertIn("--all-namespaces", client.return_value.call_args.args)
+        client.return_value.side_effect = ["", "", subprocess.CalledProcessError(1, "kubectl")]
+        with self.assertRaises(subprocess.CalledProcessError):
+            dev.check_platform_retired(self.run_dir, PROJECT, BUCKET, ZONE)
+
+    def test_dedicated_cluster_checks_argocd_controllers_and_dependents(self):
+        labels = {"app.kubernetes.io/name": "argocd-server", "app.kubernetes.io/instance": "argocd",
+                  "app.kubernetes.io/managed-by": "Helm"}
+
+        def resource(kind, name, namespace="argocd", parent=None):
+            meta = {"namespace": namespace, "name": name, "uid": kind, "labels": labels}
+            if parent:
+                meta["ownerReferences"] = [{"uid": parent, "controller": True}]
+            return {"metadata": meta, "kind": kind}
+
+        expected = [resource("Service", "kubernetes", "default"), resource("Deployment", "dns", "kube-system"),
+                    resource("Deployment", "argocd-server"), resource("Service", "argocd-server"),
+                    resource("ReplicaSet", "argocd-server-123", parent="Deployment"),
+                    resource("Pod", "argocd-server-123-456", parent="ReplicaSet")]
+
+        def check(*extra):
+            dev.check_dedicated_cluster(lambda *args: json.dumps({"items": [*expected, *extra]}))
+
+        check()
+        for extra in (resource("Deployment", "argocd-server", "other"), resource("Pod", "other", "default"),
+                      resource("Deployment", "other"), resource("Pod", "unowned", parent="Other")):
+            with self.subTest(item=extra), self.assertRaisesRegex(SystemExit, "unrelated workload"):
+                check(extra)
+        with patch.dict(labels, {"app.kubernetes.io/managed-by": "unknown"}), self.assertRaises(SystemExit):
+            check()
 
     @patch("scripts.dev.check_backend")
     @patch("scripts.dev.subprocess.check_output")
@@ -415,29 +508,20 @@ class OperatorTests(unittest.TestCase):
     @patch("scripts.dev.cluster_settings", return_value=GKE)
     @patch("scripts.dev.inputs", return_value={"project_id": PROJECT, "node_service_account": "worker"})
     @patch("scripts.dev.subprocess.check_output")
-    @patch("scripts.dev.check_platform_retired", side_effect=SystemExit("platform remains"))
-    def test_saved_cluster_plan_checks_inputs_and_retirement(self, retired, show, inputs, settings, backend):
+    def test_cluster_plan_refuses_replacement_and_stale_inputs(self, show, inputs, settings, backend):
         path = self.live / "cluster"
         (path / "upstream.auto.tfvars.json").write_text(json.dumps(inputs.return_value))
         variables = {key: {"value": value} for key, value in {**inputs.return_value, **GKE}.items()}
-        for name, actions in (("cluster.tfplan", ["create"]), ("retire.tfplan", ["delete"]),
-                              ("cluster.tfplan", ["delete"]), ("cluster.tfplan", ["create", "delete"])):
+        for name in ("cluster.tfplan", "retire.tfplan"):
             (path / name).touch()
+        for actions in (["create"], ["delete"], ["create", "delete"]):
             change = {"type": "google_container_cluster", "change": {"actions": actions}}
             show.return_value = json.dumps({"variables": variables, "resource_changes": [change]})
-            with self.subTest(name=name, actions=actions):
-                if actions == ["create"]:
-                    dev.check_layer(self.run_dir, "cluster", PROJECT, BUCKET, name)
-                    retired.assert_not_called()
-                elif name == "retire.tfplan":
-                    with self.assertRaisesRegex(SystemExit, "platform remains"):
-                        dev.check_layer(self.run_dir, "cluster", PROJECT, BUCKET, name)
-                    retired.assert_called_once_with(self.run_dir, PROJECT, BUCKET)
-                    retired.reset_mock()
-                else:
-                    with self.assertRaisesRegex(SystemExit, "replacement"):
-                        dev.check_layer(self.run_dir, "cluster", PROJECT, BUCKET, name)
-                    retired.reset_mock()
+            if actions == ["create"]:
+                dev.check_layer(self.run_dir, "cluster", PROJECT, BUCKET, "cluster.tfplan")
+            else:
+                with self.assertRaisesRegex(SystemExit, "replacement"):
+                    dev.check_layer(self.run_dir, "cluster", PROJECT, BUCKET, "cluster.tfplan")
         for key, other in (("mode", "autopilot"), ("region", "us-east1"), ("zone", "us-central1-a"), ("machine_type", "e2-medium"), ("node_count", 2),
                            ("project_id", "other-project"), ("node_service_account", "other-worker")):
             changed = {**variables, key: {"value": other}}
@@ -445,7 +529,6 @@ class OperatorTests(unittest.TestCase):
             for name in ("cluster.tfplan", "retire.tfplan"):
                 with self.subTest(key=key, name=name), self.assertRaisesRegex(SystemExit, "saved plan"):
                     dev.check_layer(self.run_dir, "cluster", PROJECT, BUCKET, name)
-        retired.assert_not_called()
 
     @patch("scripts.dev.check_backend")
     @patch("scripts.dev.subprocess.check_output")

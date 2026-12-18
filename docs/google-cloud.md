@@ -46,8 +46,11 @@ The command backs up the initial state privately, checks the new bucket and asks
 | Workload | Command |
 | --- | --- |
 | Stateless HTTP starter | `make dev-up` |
+| Both examples on one cluster | `make dev-up WORKLOAD=url-shortener EXTRA_APPS=http-service` |
 | Go API with disposable PostgreSQL and a 10 GiB disk | `make dev-up WORKLOAD=url-shortener` |
 | [Your own service](delivery.md#bring-your-own-service) from a published fork | `make dev-up WORKLOAD=orders GITOPS_REPO=https://github.com/OWNER/REPO.git` |
+
+The first service is the primary. Additional services share the same trust boundary and start on their own digest. Run `make tree` and `make preview` with the same options before provisioning. See [image promotion](promotion.md) for the opt-in tracking mode.
 
 **Cloud Run** · [Deploy an authenticated service and split traffic across revisions](cloud-run.md). This path skips the GKE foundation, cluster and Argo CD.
 
@@ -57,12 +60,12 @@ The [workflow](../scripts/dev.sh) checks the selected commit before provisioning
 
 | Stage | What changes | Expected on a fresh build |
 | --- | --- | --- |
-| [Release](../scripts/release.py) | Check public Git sources and prepare pinned Applications in the private profile. | No cluster changes. |
+| [Release](../scripts/release.py) | Check aggregate rollout capacity, published Git inputs and pinned GHCR images. Prepare the parent in the private profile. | No cluster changes. |
 | [Foundation](../infra/live/dev/foundation/) | Enable APIs, create a node service account and grant its role. | 10 creates. Retained on subsequent builds. |
 | [Cluster](../infra/live/dev/cluster/gke.tf) | Create a VPC, subnet, router, NAT and GKE. | 5 creates for Autopilot, 6 for Standard. |
 | [Namespace controls](../deploy/kubernetes-baseline/namespaces/) | Connect via the verified DNS endpoint and apply Kustomize manifests. | Restricted accounts, quotas and default-deny ingress. |
-| [Argo CD](../scripts/install-argo.sh) | Install the pinned Helm chart and register `kdp-root`. | The network child syncs first. |
-| [Workload](delivery.md#deploy-a) | Check policy, initialize PostgreSQL if selected and enable the workload child. | Migration requires separate approval. At least two available API replicas. |
+| [Argo CD](../scripts/install-argo.sh) | Install the pinned Helm chart and register `kdp-root`. | Network children sync first. |
+| [Workload](delivery.md#deploy-a) | Check policy, initialize PostgreSQL if selected and enable each service. | Migration requires separate approval. At least two available API replicas. |
 
 Continue with `make dev-status` and [inspect the Argo CD tree](delivery.md#watch-in-the-dashboard).
 
@@ -85,16 +88,31 @@ make dev-down
 
 **This permanently deletes the disposable database and disk.** The project ID prompt confirms the target for workload deletion. The project itself stays in place.
 
-1. Verify the target and namespace identities. Inspect the full namespace inventory before removing any workload. The command removes the recorded test client if present.
+1. Verify the project, live cluster endpoint and namespace identities. Stop if an unrelated workload is present. Inspect the full namespace inventory before removing any workload. The command removes the recorded test client if present.
 2. Confirm workload retirement. [Retirement](../scripts/retire.py) detaches the parent before its children, removes the workloads and policy exceptions, then releases the PostgreSQL claim and disk.
 3. Verify storage is gone and remove the owned namespaces. Unexpected objects stop cleanup for inspection.
-4. Review the Terraform destroy plan. Expect the cluster and four network resources, plus the worker pool for Standard. Approve only that inventory.
+4. Review the Terraform destroy plan. Before applying, the guard checks each deletion against the allowed Terraform address, prior resource ID, project and location. Expect the cluster and four network resources, plus the worker pool for Standard. Approve only that inventory.
 
 Require empty cluster state. Run `make dev-status` to inspect remaining cloud resources. [Disks can outlive GKE](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/deleting-a-cluster). Check for unexpected disks, addresses, forwarding rules and routers, then review billing after reporting catches up. The project, budget, foundation and GCS state remain. [Cloud Run cleanup](cloud-run.md#retire-cloud-run) is independent.
 
 ## Resume and update
 
 After successful retirement, the workflow archives the previous release privately. Use `make dev-up` again from a reviewed, published revision. If a cluster is active, inspect `make dev-status` and [the current release](delivery.md#inspect-an-existing-deployment) before changing anything.
+
+### Reconnect after an interruption
+
+If Terraform finished creating GKE but you stopped before fetching credentials, use the original published commit and the same `WORKLOAD`, `EXTRA_APPS`, `TRACK_DEV` and `GITOPS_REPO` options as `dev-up`. A second authorized operator can use a fresh clone with the original ignored Terraform inputs and their **own** Google login.
+
+```bash
+make dev-recover
+make dev-status
+```
+
+Enter the existing project ID. [Recovery](../scripts/recover.sh) finds its protected bucket, reconnects the three Terraform roots and compares the live GKE endpoint with state. It applies no plans or Kubernetes objects. Recovery checks ownership without pulling historical images or downloading Argo CD. Existing namespaces require matching receipts. On a bare cluster, the selection is provisional. Correct the options and retry without deleting local files. The recovery record permits inspection and cleanup only.
+
+For a bare cluster, run `make release-ready` with the original options to verify sources and images before [Argo CD installation](delivery.md#install-argo-cd). For a partial deployment, inspect the resources before resuming or use `make dev-down` to retire them.
+
+Each [namespace](../scripts/namespaces.sh) creation records its UID, Git revision, selected services and release fingerprint under `dev/receipts/<kube-system-uid>/` in the state bucket. Recovery checks the live owner, UID and inventory before recreating local records. If a receipt upload failed, keep the original checkout and inspect its local UID record. Never infer ownership from a matching name. Recovery cannot restore database keys or test-client IDs.
 
 <details>
 <summary>Recover an interrupted operation</summary>

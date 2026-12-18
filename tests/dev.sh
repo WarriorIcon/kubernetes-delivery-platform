@@ -86,6 +86,7 @@ checksum=$(type -P sha256sum)
 PATH=/nonexistent
 source scripts/dev.sh
 archive_release() { :; }
+tracked_status() { :; }
 sha256sum() { "$checksum" "$@"; }
 fault=${2:-none}
 WORKLOAD=${WORKLOAD:-orders}

@@ -7,7 +7,7 @@ metadata:
 rules:
   # Cache child Applications across all registered namespaces.
   - apiGroups: [argoproj.io]
-    resources: [applications]
+    resources: [applications, applicationsets]
     verbs: [list, watch]
   - apiGroups: [apps]
     resources: [deployments]

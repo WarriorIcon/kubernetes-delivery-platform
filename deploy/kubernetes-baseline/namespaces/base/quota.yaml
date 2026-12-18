@@ -4,7 +4,8 @@ metadata:
   name: workload
 spec:
   hard:
-    pods: "8"
+    # Two services at peak rollout, including draining pods and probes.
+    pods: "16"
     requests.cpu: "2"
     requests.memory: 4Gi
     requests.storage: "0"

@@ -35,7 +35,7 @@ rules:
   # The 3.6 controller caches resource kinds across all registered namespaces.
   # A forbidden list in one namespace can hide that kind in the other.
   - apiGroups: [argoproj.io]
-    resources: [applications]
+    resources: [applications, applicationsets]
     verbs: [list, watch]
   - apiGroups: [apps]
     resources: [deployments, replicasets]

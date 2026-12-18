@@ -1,0 +1,34 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Reuse the HTTP chart's probes, image, security context, Service and HPA.
+helmGlobals:
+  chartHome: ../../../deploy/charts
+helmCharts:
+  - name: http-service
+    releaseName: http-service
+    namespace: rollout-demo
+    valuesFile: values.yaml
+
+# Each overlay supplies a strategy. Only the Rollout may own the ReplicaSets.
+patches:
+  - target:
+      kind: Deployment
+    patch: |-
+      - op: replace
+        path: /apiVersion
+        value: argoproj.io/v1alpha1
+      - op: replace
+        path: /kind
+        value: Rollout
+      - op: remove
+        path: /spec/strategy
+  - target:
+      kind: HorizontalPodAutoscaler
+    patch: |-
+      - op: replace
+        path: /spec/scaleTargetRef
+        value:
+          apiVersion: argoproj.io/v1alpha1
+          kind: Rollout
+          name: http-service

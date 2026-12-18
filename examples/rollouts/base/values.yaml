@@ -1,0 +1,2 @@
+# Mark the sample Pods so a new revision is visible without changing the image.
+revision: release-a
