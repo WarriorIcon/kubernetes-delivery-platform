@@ -1,0 +1,5 @@
+# The Helm chart reads the image digest from image.yaml alongside these settings.
+runAsUser: 10001
+containerPort: 8080
+readinessPath: /
+livenessPath: /

@@ -1,2 +1,4 @@
+# Standalone preview, independent of any deployed environment.
+image: us-docker.pkg.dev/google-samples/containers/gke/hello-app@sha256:649188051906c9df7f87fb2ef04a21acbdb009c0877fa67b3132b83230411f6e
 # Mark the sample Pods so a new revision is visible without changing the image.
 revision: release-a

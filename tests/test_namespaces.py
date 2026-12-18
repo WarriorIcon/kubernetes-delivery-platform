@@ -13,7 +13,7 @@ class NamespaceTests(unittest.TestCase):
             ("app-dev", "16", "2", "4Gi", "0", "0"),
             ("data-dev", "3", "1", "2Gi", "10Gi", "1"),
         ):
-            base = Path(__file__).resolve().parents[1] / "deploy/kubernetes-baseline/namespaces" / namespace
+            base = Path(__file__).resolve().parents[1] / "kubernetes-baseline/namespaces" / namespace
             docs = list(yaml.safe_load_all(subprocess.check_output(["kubectl", "kustomize", base])))
             objects = {obj["kind"]: obj for obj in docs}
             self.assertEqual(len(docs), 6)

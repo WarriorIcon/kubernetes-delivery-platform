@@ -3,7 +3,7 @@ kind: Kustomization
 
 # Render Hello World from the shared HTTP chart before selecting a strategy.
 helmGlobals:
-  chartHome: ../../../deploy/helm/charts
+  chartHome: ../../../helm/charts
 helmCharts:
   - name: http-application
     releaseName: hello-world

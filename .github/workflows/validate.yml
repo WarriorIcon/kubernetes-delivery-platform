@@ -34,16 +34,20 @@ jobs:
           export PATH="$RUNNER_TEMP/linux-amd64:$PATH"
           # Downstream repositories can replace both examples with their own services.
           if [[ $GITHUB_REPOSITORY == WarriorIcon/kubernetes-delivery-platform ]]; then
-            for asset in deploy/applications/{hello-world,url-shortener}/dev/{values,release-b}.yaml \
-                         deploy/applications/url-shortener/{dev/image,prod/image,dev/migrate}.yaml; do
+            for asset in applications/{hello-world,url-shortener}/dev/image.yaml \
+                         applications/url-shortener/{prod/image,dev/migrate}.yaml \
+                         examples/release-a-b/{hello-world,url-shortener}/release-b.yaml; do
               test -s "$asset" || { echo "Missing bundled example file: $asset"; exit 1; }
             done
           fi
-          for values in deploy/applications/*/dev/values.yaml; do
-            app=$(basename "${values%/dev/values.yaml}")
+          for dev in applications/*/dev; do
+            for file in values.yaml image.yaml; do
+              test -s "$dev/$file" || { echo "Missing application input: $dev/$file"; exit 1; }
+            done
+            app=$(basename "${dev%/dev}")
             make preview WORKLOAD="$app" PYTHON=/usr/bin/python3 >/dev/null
           done
-          if [[ -f deploy/applications/url-shortener/dev/values.yaml && -f deploy/applications/hello-world/dev/values.yaml ]]; then
+          if [[ -f applications/url-shortener/dev/values.yaml && -f applications/hello-world/dev/values.yaml ]]; then
             make preview WORKLOAD=url-shortener EXTRA_APPS=hello-world PYTHON=/usr/bin/python3 >/dev/null
           fi
           make validate PYTHON=/usr/bin/python3

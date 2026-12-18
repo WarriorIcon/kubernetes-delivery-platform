@@ -61,11 +61,11 @@ class FleetTests(unittest.TestCase):
         self.assertEqual(source["repoURL"], REPO)
         self.assertEqual(source["targetRevision"], "a" * 40)
         self.assertTrue((ROOT / source["path"] / "Chart.yaml").is_file())
-        self.assertEqual(source["path"], "deploy/helm/charts/http-application")
+        self.assertEqual(source["path"], "helm/charts/http-application")
         self.assertEqual(source["helm"]["releaseName"], "hello-world")
-        values, = source["helm"]["valueFiles"]
-        self.assertEqual((ROOT / source["path"] / values).resolve(),
-                         ROOT / "deploy/applications/hello-world/dev/values.yaml")
+        dev = ROOT / "applications/hello-world/dev"
+        self.assertEqual([(ROOT / source["path"] / f).resolve() for f in source["helm"]["valueFiles"]],
+                         [dev / "values.yaml", dev / "image.yaml"])
 
     def test_parent_only_manages_child_applications(self):
         template = (FLEET / "app-of-apps/root.yaml.in").read_text()

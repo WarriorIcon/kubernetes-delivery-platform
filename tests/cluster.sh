@@ -25,13 +25,13 @@ kdev() {
     return 0
   fi
   if [[ $1 == get && $2 == -k ]]; then
-    [[ $3 == "deploy/kubernetes-baseline/network-policies/overlays/$workload" && $failure != file ]]
+    [[ $3 == "kubernetes-baseline/network-policies/overlays/$workload" && $failure != file ]]
     return
   fi
   if [[ $3 == wait && $* == *'.helm.valueFiles['* ]]; then
-    local file=values.yaml
-    if [[ ${selected:-a} == b ]]; then file=release-b.yaml; fi
-    [[ $* == *"=../../../applications/$workload/dev/$file "* ]] || return 1
+    local file="applications/$workload/dev/image.yaml"
+    if [[ ${selected:-a} == b ]]; then file="examples/release-a-b/$workload/release-b.yaml"; fi
+    [[ $* == *"=../../../$file "* ]] || return 1
   fi
   case "$3 $4" in
     "get networkpolicies") echo "${baseline-${closed}}" ;;

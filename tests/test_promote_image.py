@@ -124,6 +124,8 @@ class ImagePromotion(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "Timed out"):
             promotion.merge_dev("branch", 12, "expected")
 
+
+class PromotionConfiguration(unittest.TestCase):
     def test_opt_in_and_repository_contract(self):
         workflow = Path(".github/workflows/promote-image.yml")
         config = yaml.load(workflow.read_text(), Loader=yaml.BaseLoader)
@@ -134,8 +136,9 @@ class ImagePromotion(unittest.TestCase):
                      "vars.PRODUCTION_PROMOTION"):
             self.assertIn(gate, job["if"])
 
-    @unittest.skipUnless(Path("deploy/applications/url-shortener").is_dir(), "Optional shortener example excluded")
+    @unittest.skipUnless(Path("applications/url-shortener").is_dir(), "Optional shortener example excluded")
     def test_example_pins(self):
+        self.assertEqual(promotion.IMAGES, Path("applications/url-shortener"))
         for env in ["dev", "prod"]:
-            text = Path(f"deploy/applications/url-shortener/{env}/image.yaml").read_text()
+            text = (promotion.IMAGES / env / "image.yaml").read_text()
             self.assertRegex(text, rf"^image: ghcr\.io/warrioricon/go-url-shortener@{promotion.DIGEST}\n\Z")

@@ -15,7 +15,7 @@ from scripts import release
 
 
 ROOT = Path(__file__).resolve().parents[1]
-ARGO = ROOT / "deploy/argocd"
+ARGO = ROOT / "argocd"
 LOCK = {"repo": "https://github.com/example/services.git", "revision": "a" * 40,
         "workload": "url-shortener", "candidate": "pinned", "additional": {"hello-world": "example"}}
 
@@ -47,12 +47,18 @@ class RootChartTests(unittest.TestCase):
             self.assertEqual(spec["project"], "platform-network" if name in policies else "delivery")
             self.assertEqual(spec["syncPolicy"]["automated"], {"selfHeal": True, "prune": False})
             if name not in policies:
-                self.assertEqual(spec["source"]["path"], "deploy/helm/charts/http-application")
-                self.assertEqual(spec["source"]["helm"]["valueFiles"], [f"../../../applications/{name}/dev/values.yaml"])
+                self.assertEqual(spec["source"]["path"], "helm/charts/http-application")
+                self.assertEqual(spec["source"]["helm"]["valueFiles"], [
+                    f"../../../applications/{name}/dev/values.yaml",
+                    f"../../../applications/{name}/dev/image.yaml",
+                ])
             if name != "url-shortener":
                 self.assertEqual(obj, b[name])
         self.assertEqual(b["url-shortener"]["spec"]["source"]["helm"]["valueFiles"], [
-            "../../../applications/url-shortener/dev/values.yaml", "../../../applications/url-shortener/dev/release-b.yaml"])
+            "../../../applications/url-shortener/dev/values.yaml",
+            "../../../applications/url-shortener/dev/image.yaml",
+            "../../../examples/release-a-b/url-shortener/release-b.yaml",
+        ])
 
     def test_unapproved_children_and_overrides_fail_closed(self):
         inputs = release.root_source(LOCK, "a")["helm"]["valuesObject"]
@@ -74,7 +80,7 @@ class RootChartTests(unittest.TestCase):
         self.assertEqual(set(items), {"network-policy", "net-hello-world", "hello-world", "dev-image"})
         spec = items["dev-image"]["spec"]
         self.assertEqual(spec["generators"], [{"git": {"repoURL": LOCK["repo"], "revision": "main", "files": [
-            {"path": "deploy/applications/url-shortener/dev/image.yaml"}]}}])
+            {"path": "applications/url-shortener/dev/image.yaml"}]}}])
         self.assertTrue(spec["syncPolicy"]["preserveResourcesOnDeletion"])
         # Both modes share the same permissions, commit, chart, base values and destination.
         service = deepcopy(spec["template"]["spec"])
@@ -84,8 +90,10 @@ class RootChartTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             tree("b", lock)
 
-    @unittest.skipUnless(all((ROOT / "deploy/applications" / app / "dev").is_dir()
+    @unittest.skipUnless(all((ROOT / "applications" / app / "dev").is_dir()
                              for app in ("url-shortener", "hello-world")), "Optional example pair excluded")
+    @unittest.skipUnless((ROOT / "examples/release-a-b/url-shortener/release-b.yaml").is_file(),
+                         "Optional release B excluded")
     def test_preview_checks_both_releases_and_total_capacity(self):
         original = subprocess.check_output
         def rendered(cmd, **kwargs):
@@ -96,6 +104,6 @@ class RootChartTests(unittest.TestCase):
         with redirect_stdout(StringIO()), patch("scripts.release.subprocess.check_output", side_effect=rendered):
             fail = "none"
             release.preview(ROOT / "infra", LOCK)
-            for fail in ("values.yaml", "release-b.yaml", "both"):
+            for fail in ("image.yaml", "release-b.yaml", "both"):
                 with self.subTest(phase=fail), self.assertRaisesRegex(SystemExit, "Quota allows"):
                     release.preview(ROOT / "infra", LOCK)

@@ -10,12 +10,12 @@ This optional example uses a **separate central Argo CD installation**. The dev 
 ## Prepare each target
 
 1. Register a cluster with a DNS-safe name such as `dev-a`. Keep credentials in the central installation. Use annotation-based [resource tracking](https://argo-cd.readthedocs.io/en/stable/user-guide/resource_tracking/) so the Helm release name `hello-world` stays consistent across targets.
-2. Provision the [app-dev namespace baseline](../../deploy/kubernetes-baseline/namespaces/app-dev/), `runtime` service account and [Hello World ingress exception](../../deploy/kubernetes-baseline/network-policies/overlays/hello-world/). Scope the remote credentials to the namespace and required resource kinds. Start with an unoccupied target.
+2. Provision the [app-dev namespace baseline](../../kubernetes-baseline/namespaces/app-dev/), `runtime` service account and [Hello World ingress exception](../../kubernetes-baseline/network-policies/overlays/hello-world/). Scope the remote credentials to the namespace and required resource kinds. Start with an unoccupied target.
 3. In a private copy of [project.yaml](project.yaml), replace the example URLs with exact registered API servers. Remove unused destinations. Install the AppProject centrally. It permits only Deployments, Services and HPAs in `app-dev`.
 
 ## Pin the sources
 
-The `.yaml.in` files are templates. In your private copies, replace `REVIEWED_PLATFORM_COMMIT` with the full published Git SHA containing the [chart](../../deploy/helm/charts/http-application/) and [Hello World values](../../deploy/applications/hello-world/dev/values.yaml). Save the completed manifests without the `.in` suffix.
+The `.yaml.in` files are templates. In your private copies, replace `REVIEWED_PLATFORM_COMMIT` with the full published Git SHA containing the [chart](../../helm/charts/http-application/), [Hello World settings](../../applications/hello-world/dev/values.yaml) and [image digest](../../applications/hello-world/dev/image.yaml). Save the completed manifests without the `.in` suffix.
 
 **ApplicationSet** · Enable the central ApplicationSet controller. Review and install the [generator](applicationset.yaml.in). Add `kdp.example/environment=dev` and `kdp.example/hello-world=enabled` to one [cluster registration Secret](https://argo-cd.readthedocs.io/en/stable/operator-manual/applicationset/Generators-Cluster/). Verify `hello-world-dev-a` is Synced and Healthy and check the pods before enrolling another cluster.
 
