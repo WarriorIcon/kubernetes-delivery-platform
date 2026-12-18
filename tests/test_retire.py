@@ -72,9 +72,10 @@ class Cluster:
         self.vpa = None
         self.parent = parent(LOCK, "a")
         self.on_detach = None
-        self.application = application("orders", "delivery", path="deploy/helm/charts/http-application",
-                                       helm={"valueFiles": ["../../../applications/orders/dev/values.yaml"]})
-        self.policy_app = application("network-policy", "platform-network", path="deploy/kubernetes-baseline/network-policies/overlays/orders")
+        self.application = application("orders", "delivery", path="helm/charts/http-application",
+                                       helm={"valueFiles": ["../../../applications/orders/dev/values.yaml",
+                                                            "../../../applications/orders/dev/image.yaml"]})
+        self.policy_app = application("network-policy", "platform-network", path="kubernetes-baseline/network-policies/overlays/orders")
         self.policies = {
             r.APP: [policy(r.APP, "client-to-http")],
             r.DB: [policy(r.DB, "api-to-database"), policy(r.DB, "migrate-to-database")],
@@ -240,10 +241,11 @@ class RetirementTests(unittest.TestCase):
             r.retire(self.kube, PROJECT, HTTP)
         self.assertFalse(self.kube.changes)
         self.kube.parent = parent(HTTP, "b")
-        self.kube.application = application("hello-world", "delivery", path="deploy/helm/charts/http-application",
+        self.kube.application = application("hello-world", "delivery", path="helm/charts/http-application",
                                             helm={"valueFiles": ["../../../applications/hello-world/dev/values.yaml",
-                                                                 "../../../applications/hello-world/dev/release-b.yaml"]})
-        self.kube.policy_app["spec"]["source"]["path"] = "deploy/kubernetes-baseline/network-policies/overlays/hello-world"
+                                                                 "../../../applications/hello-world/dev/image.yaml",
+                                                                 "../../../examples/release-a-b/hello-world/release-b.yaml"]})
+        self.kube.policy_app["spec"]["source"]["path"] = "kubernetes-baseline/network-policies/overlays/hello-world"
         self.kube.policies = {r.APP: [policy(r.APP, "client-to-http")], r.DB: []}
         with self.assertRaisesRegex(SystemExit, "PersistentVolumeClaim"):
             r.retire(self.kube, PROJECT, HTTP)
@@ -324,7 +326,7 @@ class RetirementTests(unittest.TestCase):
 
     def test_no_candidate_lock_rejects_even_a_matching_b_tree(self):
         self.kube.parent = parent(LOCK, "b")
-        self.kube.application["spec"]["source"]["helm"]["valueFiles"].append("../../../applications/orders/dev/release-b.yaml")
+        self.kube.application["spec"]["source"]["helm"]["valueFiles"].append("../../../examples/release-a-b/orders/release-b.yaml")
         with self.assertRaisesRegex(SystemExit, "selected workload"):
             r.retire(self.kube, PROJECT, {**LOCK, "candidate": None})
         self.assertFalse(self.kube.changes)
@@ -385,7 +387,7 @@ class RetirementTests(unittest.TestCase):
             lambda c: c.application["spec"].update(project="other"),
             lambda c: c.application["metadata"].update(labels={}),
             lambda c: c.application["spec"]["source"].update(targetRevision="b" * 40),
-            lambda c: c.application["spec"]["source"].update(path="deploy/other"),
+            lambda c: c.application["spec"]["source"].update(path="other"),
             lambda c: c.application["spec"]["source"].update(kustomize={"images": ["different"]}),
             lambda c: c.policy_app["spec"]["source"].update(directory={"recurse": True}),
             lambda c: c.policy_app["metadata"].update(finalizers=["resources-finalizer.argocd.argoproj.io"]),
@@ -394,7 +396,7 @@ class RetirementTests(unittest.TestCase):
             lambda c: c.policy_app["spec"]["destination"].update(namespace=r.DB),
             lambda c: c.policy_app["spec"]["source"].update(repoURL="another.git"),
             lambda c: c.policy_app["spec"]["source"].update(path="another-path"),
-            lambda c: c.policy_app["spec"]["source"].update(path="deploy/kubernetes-baseline/network-policies/overlays/hello-world"),
+            lambda c: c.policy_app["spec"]["source"].update(path="kubernetes-baseline/network-policies/overlays/hello-world"),
             lambda c: c.policies[r.DB][0]["metadata"].update(labels={}),
             lambda c: c.policies[r.APP][0]["metadata"].update(annotations={}),
             lambda c: c.policies[r.APP].append(policy(r.APP, "unrelated")),

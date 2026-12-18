@@ -12,7 +12,7 @@ APP = "WarriorIcon/go-url-shortener"
 PLATFORM = "WarriorIcon/kubernetes-delivery-platform"
 SOURCE = f"/repos/{APP}/actions"
 DEST = f"/repos/{PLATFORM}"
-IMAGES = Path("deploy/applications/url-shortener")
+IMAGES = Path("applications/url-shortener")
 IMAGE = "ghcr.io/warrioricon/go-url-shortener"
 DIGEST = r"sha256:[0-9a-f]{64}"
 

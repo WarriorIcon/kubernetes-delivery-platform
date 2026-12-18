@@ -18,9 +18,9 @@ from scripts import database as db
 
 IMAGE = "registry.example.com/team/orders@sha256:" + "a" * 64
 LOCK = {"workload": "orders", "image": IMAGE, "revision": "f" * 40, "postgres": True}
-MIGRATION = "deploy/applications/orders/dev/migrate.yaml"
-VALUES = "deploy/applications/orders/dev/values.yaml"
-EXAMPLE = db.ROOT / "deploy/applications/url-shortener/dev/migrate.yaml"
+MIGRATION = "applications/orders/dev/migrate.yaml"
+IMAGE_FILE = "applications/orders/dev/image.yaml"
+EXAMPLE = db.ROOT / "applications/url-shortener/dev/migrate.yaml"
 
 
 class Cluster:
@@ -73,9 +73,10 @@ class DatabaseTests(unittest.TestCase):
         self.kube = Cluster()
         self.objects = self.kube.objects
         # Use an unrelated application's command, schema and registry; no cluster or Git required.
-        self.inputs = {"deploy/database/" + name: (db.ROOT / "deploy/database" / name).read_bytes()
+        database = Path("kubernetes-baseline/databases")
+        self.inputs = {str(database / name): (db.ROOT / database / name).read_bytes()
                        for name in ("postgres.yaml", "pg_hba.conf")}
-        self.inputs[VALUES] = yaml.safe_dump({"image": IMAGE}).encode()
+        self.inputs[IMAGE_FILE] = yaml.safe_dump({"image": IMAGE}).encode()
         self.inputs[MIGRATION] = yaml.safe_dump({
             "kind": "Job",
             "metadata": {"name": "migrate", "namespace": db.DB, "labels": {db.OWNER: db.MANAGER}},
@@ -119,6 +120,14 @@ class DatabaseTests(unittest.TestCase):
                     db.bootstrap(self.kube, self.private, LOCK)
                 self.assertEqual(self.kube.commands, [])
                 (self.repo / path).write_bytes(body)
+
+    def test_migration_uses_approved_image_even_when_tracking(self):
+        newer = IMAGE[:-1] + "b"
+        _, _, job, _ = db._manifests(dict(LOCK, tracked=newer))
+        container, = job["spec"]["template"]["spec"]["containers"]
+        self.assertEqual(container["image"], IMAGE)
+        with self.assertRaisesRegex(SystemExit, "approved application image"):
+            db._manifests(dict(LOCK, image=newer, tracked=newer))
 
     @unittest.skipUnless(EXAMPLE.is_file(), "Optional example removed")
     def test_manifest_contract(self):

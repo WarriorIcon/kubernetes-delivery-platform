@@ -77,18 +77,18 @@ help:
 	  'Local inspection (default WORKLOAD=hello-world)' \
 	  '  make preview             Render the selected service and its network policy' \
 	  '  make tree                Show the Argo CD children for the selected services' \
-	  '  make compare             Show the rendered change from A to B' \
+	  '  make compare             Preview the optional release A/B example' \
 	  '  make preview-bootstrap   Plan project creation with mock providers' \
 	  '  make check               Run tests and validate all Terraform roots' \
 	  '  make chart-check         Verify the pinned Argo CD chart and permissions' \
 	  '' \
 	  'Google Cloud (after one-time project setup in docs/google-cloud.md)' \
 	  '  make dev-bootstrap       Create the project and move initial state to GCS (once)' \
-	  '  make dev-up              Review Terraform plans, provision GKE and deploy A' \
+	  '  make dev-up              Review plans, provision GKE and deploy by digest' \
 	  '  make dev-recover         Reconnect to an existing project and verify ownership' \
 	  '  make dev-status          Show cloud resources and the running workload' \
-	  '  make promote             Move the prepared workload to release B' \
-	  '  make rollback            Restore A on the primary service (fixed releases)' \
+	  '  make promote             Switch from A to B in the optional example' \
+	  '  make rollback            Restore A in the optional example' \
 	  '  make dev-down            Retire the workload, storage, namespaces and cluster' \
 	  '  Run both examples with make dev-up WORKLOAD=url-shortener EXTRA_APPS=hello-world.' \
 	  '' \
@@ -109,12 +109,13 @@ preview tree:
 compare:
 	@set -euo pipefail; \
 	  $(MAKE) --no-print-directory preview >/dev/null; \
-	  dir="deploy/applications/$$WORKLOAD/dev"; \
-	  [[ $$TRACK_DEV == false && -f $$dir/release-b.yaml ]] || { echo 'A/B comparison requires a fixed release with a candidate.' >&2; exit 1; }; \
-	  args=("$$WORKLOAD" deploy/helm/charts/http-application -n app-dev -f "$$dir/values.yaml"); \
+	  dir="applications/$$WORKLOAD/dev"; \
+	  candidate="examples/release-a-b/$$WORKLOAD/release-b.yaml"; \
+	  [[ $$TRACK_DEV == false && -f $$candidate ]] || { echo 'A/B comparison requires a fixed release with a candidate.' >&2; exit 1; }; \
+	  args=("$$WORKLOAD" helm/charts/http-application -n app-dev -f "$$dir/values.yaml" -f "$$dir/image.yaml"); \
 	  tmp=$$(mktemp -d); trap 'rm -f -- "$$tmp/a" "$$tmp/b"; rmdir "$$tmp"' EXIT; \
 	  helm template "$${args[@]}" >"$$tmp/a"; \
-	  helm template "$${args[@]}" -f "$$dir/release-b.yaml" >"$$tmp/b"; \
+	  helm template "$${args[@]}" -f "$$candidate" >"$$tmp/b"; \
 	  diff -u --label release-a --label release-b "$$tmp/a" "$$tmp/b" || test $$? -eq 1
 
 dev-recover:

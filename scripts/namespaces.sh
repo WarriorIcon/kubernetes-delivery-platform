@@ -41,7 +41,7 @@ if [[ $1 == install ]]; then
   [[ -z $existing ]] || stop "Review existing namespaces before installation: $existing"
   mkdir -p "$records"
   for ns in "${namespaces[@]}"; do
-    overlay="deploy/kubernetes-baseline/namespaces/$ns"
+    overlay="kubernetes-baseline/namespaces/$ns"
     component=app.kubernetes.io/component
     uid=$(kdev create -k "$overlay" -l "$component=namespace" -o jsonpath='{.metadata.uid}')
     [[ $uid =~ ^[a-f0-9-]{36}$ ]] || stop "Check the namespace creation result for $ns."

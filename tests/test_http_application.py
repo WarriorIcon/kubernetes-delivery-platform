@@ -10,9 +10,11 @@ import yaml
 
 
 ROOT = Path(__file__).resolve().parents[1]
-CHART = ROOT / "deploy/helm/charts/http-application"
+CHART = ROOT / "helm/charts/http-application"
 NAME = "hello-world"
-EXAMPLE = ROOT / "deploy/applications" / NAME / "dev"
+EXAMPLE = ROOT / "applications" / NAME / "dev"
+CANDIDATE = ROOT / "examples/release-a-b" / NAME / "release-b.yaml"
+IMAGE = "registry.example.org/team/orders@sha256:" + "b" * 64
 SELECTOR = {"app.kubernetes.io/name": NAME}
 
 
@@ -40,17 +42,22 @@ def render(*args, **kwargs):
 class HTTPApplicationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.objects = render()
+        cls.objects = render(values={"image": IMAGE})
         cls.deployment = cls.objects["Deployment"]["spec"]
         cls.pod = cls.deployment["template"]["spec"]
         cls.service = cls.objects["Service"]["spec"]
 
-    @unittest.skipUnless((EXAMPLE / "release-b.yaml").is_file(), "Optional HTTP candidate excluded")
+    def test_chart_requires_an_explicit_image(self):
+        self.assertNotIn("image", yaml.safe_load((CHART / "values.yaml").read_text()))
+        result = template()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("image", result.stderr)
+
+    @unittest.skipUnless(EXAMPLE.is_dir() and CANDIDATE.is_file(), "Optional HTTP example excluded")
     def test_release_b_only_switches_the_reviewed_image(self):
-        values = str(EXAMPLE / "values.yaml")
-        override = str(EXAMPLE / "release-b.yaml")
-        stable = render("-f", values)
-        candidate = render("-f", values, "-f", override)
+        files = ("-f", str(EXAMPLE / "values.yaml"), "-f", str(EXAMPLE / "image.yaml"))
+        stable = render(*files)
+        candidate = render(*files, "-f", str(CANDIDATE))
         [a] = stable["Deployment"]["spec"]["template"]["spec"]["containers"]
         [b] = candidate["Deployment"]["spec"]["template"]["spec"]["containers"]
         self.assertNotEqual(a["image"], b["image"])
@@ -158,7 +165,7 @@ class HTTPApplicationTests(unittest.TestCase):
         }.items():
             for value in invalid:
                 with self.subTest(key=key, value=value):
-                    result = template(values={key: value})
+                    result = template(values={"image": IMAGE, key: value})
                     self.assertNotEqual(result.returncode, 0)
                     # Helm versions report invalid map keys at different JSON paths.
                     self.assertIn("schema", result.stderr.lower())
@@ -166,11 +173,11 @@ class HTTPApplicationTests(unittest.TestCase):
     def test_release_name_must_also_be_a_service_name(self):
         for name in ("1orders", "orders.api"):
             with self.subTest(name=name):
-                self.assertNotEqual(template(name=name).returncode, 0)
+                self.assertNotEqual(template(name=name, values={"image": IMAGE}).returncode, 0)
 
     def test_requests_must_fit_limits_and_metadata_requires_a_revision(self):
         for values in ({"resources": {"limits": {"cpu": "50m"}}},
                        {"resources": {"requests": {"memory": "512Mi"}}},
                        {"podMetadata": True}):
             with self.subTest(values=values):
-                self.assertNotEqual(template(values=values).returncode, 0)
+                self.assertNotEqual(template(values={"image": IMAGE, **values}).returncode, 0)

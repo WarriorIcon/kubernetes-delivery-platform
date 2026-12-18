@@ -48,9 +48,10 @@ The command backs up the initial state privately, checks the new bucket and asks
 | Hello World · stateless HTTP service | `make dev-up` |
 | Both examples on one cluster | `make dev-up WORKLOAD=url-shortener EXTRA_APPS=hello-world` |
 | Go API with disposable PostgreSQL and a 10 GiB disk | `make dev-up WORKLOAD=url-shortener` |
+| Go API with [image tracking](promotion.md) | `make dev-up WORKLOAD=url-shortener TRACK_DEV=true` |
 | [Your own service](delivery.md#bring-your-own-service) from a published fork | `make dev-up WORKLOAD=orders GITOPS_REPO=https://github.com/OWNER/REPO.git` |
 
-The first service is the primary. Additional services share the same trust boundary and start on their own digest. Run `make tree` and `make preview` with the same options before provisioning. See [image promotion](promotion.md) for the opt-in tracking mode.
+The first service is the primary. Additional services share the same trust boundary and start on their own digest. Run `make tree` and `make preview` with the same options before provisioning. With tracking enabled, only the primary image follows `main`. Otherwise the installation commit pins both `values.yaml` and `image.yaml`.
 
 **Cloud Run** · [Deploy an authenticated service and split traffic across revisions](cloud-run.md). This path skips the GKE foundation, cluster and Argo CD.
 
@@ -63,7 +64,7 @@ The [workflow](../scripts/dev.sh) checks the selected commit before provisioning
 | [Release](../scripts/release.py) | Check aggregate rollout capacity, published Git inputs and pinned GHCR images. Prepare the parent in the private profile. | No cluster changes. |
 | [Foundation](../infra/live/dev/foundation/) | Enable APIs, create a node service account and grant its role. | 10 creates. Retained on subsequent builds. |
 | [Cluster](../infra/live/dev/cluster/gke.tf) | Create a VPC, subnet, router, NAT and GKE. | 5 creates for Autopilot, 6 for Standard. |
-| [Namespace controls](../deploy/kubernetes-baseline/namespaces/) | Connect via the verified DNS endpoint and apply Kustomize manifests. | Restricted accounts, quotas and default-deny ingress. |
+| [Namespace controls](../kubernetes-baseline/namespaces/) | Connect via the verified DNS endpoint and apply Kustomize manifests. | Restricted accounts, quotas and default-deny ingress. |
 | [Argo CD](../scripts/install-argo.sh) | Install the pinned Helm chart and register `kdp-root`. | Network children sync first. |
 | [Workload](delivery.md#deploy-a) | Check policy, initialize PostgreSQL if selected and enable each service. | Migration requires separate approval. At least two available API replicas. |
 
@@ -74,7 +75,7 @@ Continue with `make dev-status` and [inspect the Argo CD tree](delivery.md#watch
 
 Run `make dev-plan LAYER=foundation` followed by `make dev-apply LAYER=foundation` after review. For the cluster, use `make dev-plan` and `make dev-apply`. The default layer is `cluster`. Each apply displays the saved plan, asks for confirmation and verifies the target. These commands operate on one root only. Use the full workflow for a fresh environment.
 
-The [guard](../scripts/dev.py) selects the bucket from bootstrap and verifies the backend, workspace, identity and saved variables. Each [backend](../infra/live/dev/cluster/backend.tf) selects its own state prefix. Ignored `upstream.auto.tfvars.json` files pass only the required outputs from earlier roots. Terraform owns Google Cloud resources. Kubernetes objects live under [deploy](../deploy/).
+The [guard](../scripts/dev.py) selects the bucket from bootstrap and verifies the backend, workspace, identity and saved variables. Each [backend](../infra/live/dev/cluster/backend.tf) selects its own state prefix. Ignored `upstream.auto.tfvars.json` files pass only the required outputs from earlier roots. Terraform owns Google Cloud resources. [Kubernetes controls](../kubernetes-baseline/) and [application settings](../applications/) live outside Terraform.
 
 </details>
 

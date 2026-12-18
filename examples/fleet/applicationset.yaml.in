@@ -29,11 +29,13 @@ spec:
       source:
         repoURL: https://github.com/WarriorIcon/kubernetes-delivery-platform.git
         targetRevision: REVIEWED_PLATFORM_COMMIT
-        path: deploy/helm/charts/http-application
+        path: helm/charts/http-application
         helm:
           # Keep the Service, pod labels and ingress selector aligned across clusters.
           releaseName: hello-world
-          valueFiles: [../../../applications/hello-world/dev/values.yaml]
+          valueFiles:
+            - ../../../applications/hello-world/dev/values.yaml
+            - ../../../applications/hello-world/dev/image.yaml
       syncPolicy:
         automated:
           selfHeal: true

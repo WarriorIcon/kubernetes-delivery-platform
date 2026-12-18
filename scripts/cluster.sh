@@ -75,12 +75,12 @@ wait_network() {
     if [[ $name == "$workload" ]]; then child=applications.argoproj.io/network-policy; fi
     kdev -n argocd wait "$child" --for=create --timeout=5m || return 1
     kdev -n argocd wait "$child" --timeout=10m \
-      --for="jsonpath={.status.sync.comparedTo.source.path}=deploy/kubernetes-baseline/network-policies/overlays/$name" \
+      --for="jsonpath={.status.sync.comparedTo.source.path}=kubernetes-baseline/network-policies/overlays/$name" \
       --for="jsonpath={.status.sync.revision}=$sha" \
       --for='jsonpath={.status.sync.status}=Synced' --for='jsonpath={.status.health.status}=Healthy' || return 1
     wait_idle "$child" || return 1
     if [[ $name == "$workload" ]]; then
-      kdev get -k "deploy/kubernetes-baseline/network-policies/overlays/$name" -o name || return 1
+      kdev get -k "kubernetes-baseline/network-policies/overlays/$name" -o name || return 1
     else
       kdev -n app-dev get "networkpolicy/$name-client-to-http" -o name || return 1
     fi
@@ -104,8 +104,8 @@ wait_release() {
 
 wait_service() {
   local name=$1 phase=$2 sha=$3 child="applications.argoproj.io/$1" expected available
-  expected="../../../applications/$name/dev/values.yaml"
-  if [[ $phase == b ]]; then expected="../../../applications/$name/dev/release-b.yaml"; fi
+  expected="../../../applications/$name/dev/image.yaml"
+  if [[ $phase == b ]]; then expected="../../../examples/release-a-b/$name/release-b.yaml"; fi
   kdev -n argocd wait "$child" --for=create --timeout=5m || return 1
   kdev -n argocd wait "$child" --timeout=10m \
     --for="jsonpath={.status.sync.comparedTo.source.helm.valueFiles[-1]}=$expected" \

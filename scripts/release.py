@@ -30,10 +30,10 @@ REPO = re.compile(r"https://github\.com/([A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-
 DIGEST = r"sha256:[a-f0-9]{64}"
 NAME = re.compile(r"[a-z](?:[a-z0-9-]{0,51}[a-z0-9])?")
 IMAGE = re.compile(rf"([a-z0-9.-]+(?::[0-9]+)?/[a-z0-9._/-]+)@({DIGEST})")
-CHART = "deploy/helm/charts/http-application"
-ROOT_CHART = "deploy/helm/charts/app-of-apps"
-ROOT_TEMPLATE = "deploy/argocd/bootstrap/root-application.yaml.in"
-OVERLAYS = "deploy/kubernetes-baseline/network-policies/overlays"
+CHART = "helm/charts/http-application"
+ROOT_CHART = "helm/charts/app-of-apps"
+ROOT_TEMPLATE = "argocd/bootstrap/root-application.yaml.in"
+OVERLAYS = "kubernetes-baseline/network-policies/overlays"
 MANIFESTS = ("application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json")
 INDEXES = ("application/vnd.oci.image.index.v1+json", "application/vnd.docker.distribution.manifest.list.v2+json")
 
@@ -117,7 +117,11 @@ def app_dir(workload):
     if (not isinstance(workload, str) or not NAME.fullmatch(workload)
             or workload.startswith("net-") or workload in {"dev-image", "kdp-root", "network-policy", "probe", "http-client", "kubernetes"}):
         raise SystemExit("Use an application DNS label starting with a letter, up to 53 characters.")
-    return f"deploy/applications/{workload}/dev"
+    return f"applications/{workload}/dev"
+
+
+def candidate_file(workload):
+    return f"examples/release-a-b/{workload}/release-b.yaml"
 
 
 def _binding(root, repo, workload, extras=(), track=False):
@@ -132,14 +136,15 @@ def _binding(root, repo, workload, extras=(), track=False):
         if not re.fullmatch(r"[a-f0-9]{40}", revision):
             raise ValueError
         values = yaml.safe_load(_read(app / "values.yaml"))
-        candidate = app / "release-b.yaml"
-        if track:
-            selected = yaml.safe_load(_read(app / "image.yaml"))
-            if (set(selected) != {"image"} or not IMAGE.fullmatch(selected["image"])
-                    or selected["image"].split("@")[0] != values["image"].split("@")[0]):
-                raise ValueError
-        overlay = yaml.safe_load(_read(candidate)) if candidate.exists() else {}
-        image = values["image"]
+        pin = yaml.safe_load(_read(app / "image.yaml"))
+        if not isinstance(values, dict) or "image" in values:
+            raise SystemExit(f"Keep settings in {app_dir(workload)}/values.yaml and the image in image.yaml.")
+        if not isinstance(pin, dict) or set(pin) != {"image"}:
+            raise SystemExit(f"Only the image field belongs in {app_dir(workload)}/image.yaml.")
+        image = pin["image"]
+        candidate = root.parent / candidate_file(workload)
+        has_candidate = not track and candidate.is_file()
+        overlay = yaml.safe_load(_read(candidate)) if has_candidate else {}
         other = overlay.get("image", image)
         for ref in (image, other):
             if not IMAGE.fullmatch(ref) or ".." in ref or "//" in ref:
@@ -148,11 +153,12 @@ def _binding(root, repo, workload, extras=(), track=False):
         if postgres != (root.parent / OVERLAYS / workload / "postgres.yaml").is_file():
             raise ValueError
     except (OSError, ValueError, KeyError, TypeError, AttributeError, yaml.YAMLError, subprocess.CalledProcessError):
-        raise SystemExit("Check the Git revision, application values, pinned images and optional migration policy.") from None
+        raise SystemExit("Check the Git revision, dev/values.yaml, dev/image.yaml, optional release B and migration policy.") from None
     result = {"repo": repo, "workload": workload, "revision": revision, "postgres": postgres,
-              "image": image, "candidate": other if candidate.exists() and not track else None}
+              "image": image, "candidate": other if has_candidate else None}
     if track:
-        result["tracked"] = selected["image"]
+        # The live ApplicationSet can advance only the digest in this approved repository.
+        result["tracked"] = image
     if extras:
         more = {}
         for name in extras:
@@ -176,24 +182,24 @@ def sources(root, data):
     """Enumerate only release inputs, never arbitrary working-directory paths."""
     workload = data["workload"]
     directory = app_dir(workload)
-    paths = [f"{directory}/values.yaml", ROOT_TEMPLATE]
+    paths = [ROOT_TEMPLATE]
     paths += [f"{ROOT_CHART}/{f}" for f in (
         "Chart.yaml", "values.schema.json", "templates/_helpers.tpl",
         "templates/network-application.yaml", "templates/service-application.yaml",
         "templates/dev-image-applicationset.yaml",
     )]
-    for name in data.get("additional", {}):
-        paths += [f"{app_dir(name)}/values.yaml", f"{OVERLAYS}/{name}/kustomization.yaml"]
-    if "tracked" in data:
-        paths.append(f"{directory}/image.yaml")
+    for name in services(data):
+        paths += [f"{app_dir(name)}/values.yaml", f"{app_dir(name)}/image.yaml",
+                  f"{OVERLAYS}/{name}/kustomization.yaml"]
     if data["candidate"]:
-        paths.append(f"{directory}/release-b.yaml")
+        paths.append(candidate_file(workload))
     paths += [f"{CHART}/{f}" for f in ("Chart.yaml", "values.yaml", "values.schema.json",
               "templates/_helpers.tpl", "templates/deployment.yaml", "templates/service.yaml", "templates/hpa.yaml")]
-    paths += ["deploy/kubernetes-baseline/network-policies/base/kustomization.yaml", "deploy/kubernetes-baseline/network-policies/base/client-to-http.yaml",
-              f"{OVERLAYS}/{workload}/kustomization.yaml"]
+    paths += ["kubernetes-baseline/network-policies/base/kustomization.yaml",
+              "kubernetes-baseline/network-policies/base/client-to-http.yaml"]
     if data["postgres"]:
-        paths += [f"{directory}/migrate.yaml", "deploy/database/postgres.yaml", "deploy/database/pg_hba.conf",
+        paths += [f"{directory}/migrate.yaml", "kubernetes-baseline/databases/postgres.yaml",
+                  "kubernetes-baseline/databases/pg_hba.conf",
                   f"{OVERLAYS}/{workload}/postgres.yaml"]
     return paths
 
@@ -375,7 +381,7 @@ def verify_sync(lock, phase, items):
 
 def stage_argo(root, lock, *, check=False):
     """Verify upstream CRDs and prepare the restricted projects from the same release lock."""
-    source = root.parent / "deploy/argocd"
+    source = root.parent / "argocd"
     cache = _runtime(root) / "argo-install"
     if cache.is_symlink():
         raise SystemExit("Refusing a linked Argo CD directory.")
@@ -449,21 +455,20 @@ def stage_argo(root, lock, *, check=False):
 
 def preview(root, lock):
     """Check rendered releases against namespace quota before any provisioning."""
-    base = root.parent / "deploy"
-    quota = yaml.safe_load((base / "kubernetes-baseline/namespaces/base/quota.yaml").read_text())["spec"]["hard"]
+    base = root.parent / "kubernetes-baseline"
+    quota = yaml.safe_load((base / "namespaces/base/quota.yaml").read_text())["spec"]["hard"]
     capacity = [int(quota["pods"]), 1000 * int(quota["requests.cpu"]), 1024 * int(quota["requests.memory"][:-2])]
     totals = [0, 0, 0]
     for name in services(lock):
         directory = root.parent / app_dir(name)
-        cmd = ["helm", "template", name, CHART, "-n", "app-dev", "-f", str(directory / "values.yaml")]
-        if name == lock["workload"] and "tracked" in lock:
-            cmd.extend(["-f", str(directory / "image.yaml")])
+        cmd = ["helm", "template", name, CHART, "-n", "app-dev",
+               "-f", str(directory / "values.yaml"), "-f", str(directory / "image.yaml")]
         peak = [0, 0, 0]
         for phase in ("a", "b"):
             if phase == "b":
                 if name != lock["workload"] or not lock["candidate"]:
                     continue
-                cmd.extend(["-f", str(directory / "release-b.yaml")])
+                cmd.extend(["-f", str(root.parent / candidate_file(name))])
             rendered = subprocess.check_output(cmd, text=True)
             objects = {obj["kind"]: obj["spec"] for obj in yaml.safe_load_all(rendered)}
             spec = objects["Deployment"]
@@ -517,11 +522,12 @@ if __name__ == "__main__":
         sys.exit("Usage: release.py [--check | --verify-sync current|a|b]")
     check = bool(sys.argv[1:])
     changed = subprocess.run(
-        ["git", "status", "--porcelain", "--untracked-files=all", "--", "infra", "deploy"],
+        ["git", "status", "--porcelain", "--untracked-files=all", "--",
+         "infra", "applications", "helm", "argocd", "kubernetes-baseline", "examples/release-a-b"],
         cwd=root.parent, stdout=subprocess.PIPE,
     )
     if changed.returncode or changed.stdout:
-        sys.exit("Use infra/ and deploy/ from the reviewed public commit. Check git status.")
+        sys.exit("Use infrastructure, charts and application files from the reviewed public commit. Check git status.")
     # Recovery needs no registry, GitHub or chart download. Never authorize a deployment with this record.
     if restoring or sys.argv[1:] == ["--describe"]:
         data = _binding(root, repo, workload, extras, track == "true")

@@ -6,7 +6,7 @@ import unittest
 import yaml
 
 
-ARGO = Path(__file__).resolve().parents[1] / "deploy/argocd"
+ARGO = Path(__file__).resolve().parents[1] / "argocd"
 READ = {"get", "list", "watch"}
 
 

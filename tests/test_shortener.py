@@ -12,12 +12,12 @@ from unittest.mock import call, patch
 
 import yaml
 
-DEPLOY = Path(__file__).resolve().parents[1] / "deploy"
-EXAMPLE = DEPLOY / "applications/url-shortener/dev"
+ROOT = Path(__file__).resolve().parents[1]
+EXAMPLE = ROOT / "applications/url-shortener/dev"
 if not EXAMPLE.is_dir():
     raise unittest.SkipTest("Optional shortener example excluded")
 
-client = import_module("deploy.applications.url-shortener.dev.probe.client")
+client = import_module("applications.url-shortener.dev.probe.client")
 PATH = "/r/aB0123-_cDeF"
 API_TARGET = {"apiVersion": "apps/v1", "kind": "Deployment", "name": "url-shortener"}
 
@@ -27,12 +27,13 @@ class ShortenerTests(unittest.TestCase):
     def setUpClass(cls):
         client_yaml = subprocess.check_output(["kubectl", "kustomize", str(EXAMPLE / "probe")])
         cls.probe = list(yaml.safe_load_all(client_yaml))
-        chart = DEPLOY / "helm/charts/http-application"
-        args = ["helm", "template", "url-shortener", str(chart), "-n", "app-dev", "-f", str(EXAMPLE / "values.yaml")]
-        cls.releases = {
-            "a": list(yaml.safe_load_all(subprocess.check_output(args))),
-            "b": list(yaml.safe_load_all(subprocess.check_output(args + ["-f", str(EXAMPLE / "release-b.yaml")]))),
-        }
+        chart = ROOT / "helm/charts/http-application"
+        args = ["helm", "template", "url-shortener", str(chart), "-n", "app-dev",
+                "-f", str(EXAMPLE / "values.yaml"), "-f", str(EXAMPLE / "image.yaml")]
+        cls.releases = {"a": list(yaml.safe_load_all(subprocess.check_output(args)))}
+        candidate = ROOT / "examples/release-a-b/url-shortener/release-b.yaml"
+        if candidate.is_file():
+            cls.releases["b"] = list(yaml.safe_load_all(subprocess.check_output(args + ["-f", str(candidate)])))
 
     def test_only_the_http_application_is_reconciled(self):
         for release in self.releases.values():
@@ -53,7 +54,7 @@ class ShortenerTests(unittest.TestCase):
         self.assertEqual(vpa["spec"], {"targetRef": API_TARGET, "updatePolicy": {"updateMode": "Off"}})
 
     def test_release_contract_and_database_access(self):
-        image = yaml.safe_load((EXAMPLE / "values.yaml").read_text())["image"]
+        image = yaml.safe_load((EXAMPLE / "image.yaml").read_text())["image"]
         for phase, release in self.releases.items():
             template = next(o["spec"]["template"] for o in release if o["kind"] == "Deployment")
             self.assertEqual(template["metadata"]["labels"], {

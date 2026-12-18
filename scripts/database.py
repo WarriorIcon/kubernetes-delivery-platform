@@ -154,7 +154,7 @@ def _manifests(lock):
     if not release.IMAGE.fullmatch(image):
         raise SystemExit("Use the verified application digest for migration.")
     # A migration receives the admin password. Check its image against Git independently.
-    if yaml.safe_load(_approved(f"{app}/values.yaml", revision))["image"] != image:
+    if yaml.safe_load(_approved(f"{app}/image.yaml", revision))["image"] != image:
         raise SystemExit("The migration digest differs from the approved application image.")
     job = yaml.safe_load(_approved(f"{app}/migrate.yaml", revision))
     container, = job["spec"]["template"]["spec"]["containers"]
@@ -167,8 +167,8 @@ def _manifests(lock):
     if (not all(isinstance(v, str) and re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", v) for v in names.values())
             or names["DATABASE_USER"] == "postgres" or names["DATABASE_USER"].startswith("pg_")):
         raise SystemExit("Review DATABASE_NAME and DATABASE_USER in the migration Job.")
-    postgres = Template(_approved("deploy/database/postgres.yaml", revision).decode()).substitute(names)
-    hba = Template(_approved("deploy/database/pg_hba.conf", revision).decode()).substitute(names)
+    postgres = Template(_approved("kubernetes-baseline/databases/postgres.yaml", revision).decode()).substitute(names)
+    hba = Template(_approved("kubernetes-baseline/databases/pg_hba.conf", revision).decode()).substitute(names)
     service, database = yaml.safe_load_all(postgres)
     return service, database, job, hba.encode()
 

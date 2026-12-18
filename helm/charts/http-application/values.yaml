@@ -1,5 +1,4 @@
-# Default for a standalone chart preview. Pin the deployed image in the application's values.
-image: us-docker.pkg.dev/google-samples/containers/gke/hello-app@sha256:649188051906c9df7f87fb2ef04a21acbdb009c0877fa67b3132b83230411f6e
+# Image is required. Pass the application’s dev/image.yaml after dev/values.yaml.
 runAsUser: 10001
 
 # Match the process's listening port. Clients always use the Service on 8080.
@@ -8,7 +7,7 @@ readinessPath: /
 # Startup and liveness checks share this endpoint.
 livenessPath: /
 
-# Override per application in deploy/applications/<name>/dev/values.yaml.
+# Override per application in applications/<name>/dev/values.yaml.
 # The HPA measures CPU use relative to the request.
 resources:
   requests:

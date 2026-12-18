@@ -8,9 +8,9 @@ import unittest
 import yaml
 
 
-DEPLOY = Path(__file__).resolve().parents[1] / "deploy"
-OVERLAYS = DEPLOY / "kubernetes-baseline/network-policies/overlays"
-APPLICATIONS = sorted(app for app in (DEPLOY / "applications").iterdir() if (app / "dev").is_dir())
+ROOT = Path(__file__).resolve().parents[1]
+OVERLAYS = ROOT / "kubernetes-baseline/network-policies/overlays"
+APPLICATIONS = sorted(app for app in (ROOT / "applications").iterdir() if (app / "dev").is_dir())
 APP = "app.kubernetes.io/name"
 API, DB = "app-dev", "data-dev"
 
@@ -74,25 +74,25 @@ class NetworkPolicyTests(unittest.TestCase):
             self.assertIn(port, [p[field] for p in container["ports"] if p.get("protocol", "TCP") == "TCP"])
 
     def test_http_client_is_time_limited_and_has_no_api_token(self):
-        client = yaml.safe_load((DEPLOY / "checks/http-client.yaml").read_text())
+        client = yaml.safe_load((ROOT / "kubernetes-baseline/checks/http-client.yaml").read_text())
         self.assertFalse(client["spec"]["automountServiceAccountToken"])
         self.assertEqual(client["spec"]["activeDeadlineSeconds"], 300)
 
     @unittest.skipUnless(shutil.which("helm"), "Helm is required to render the HTTP application")
     def test_allowed_peers_and_ports_match_every_release(self):
-        chart = DEPLOY / "helm/charts/http-application"
+        chart = ROOT / "helm/charts/http-application"
         for app in APPLICATIONS:
             if (app / "dev/probe").is_dir():
                 peers = kustomize(app / "dev/probe")
             else:
-                peers = [yaml.safe_load((DEPLOY / "checks/http-client.yaml").read_text())]
+                peers = [yaml.safe_load((ROOT / "kubernetes-baseline/checks/http-client.yaml").read_text())]
             if (app / "dev/migrate.yaml").exists():
-                peers.extend(yaml.safe_load_all((DEPLOY / "database/postgres.yaml").read_text()))
+                peers.extend(yaml.safe_load_all((ROOT / "kubernetes-baseline/databases/postgres.yaml").read_text()))
                 peers.append(yaml.safe_load((app / "dev/migrate.yaml").read_text()))
             command = ["helm", "template", app.name, str(chart), "--namespace", API]
-            # Release B and image tracking are independent overrides of the pinned dev values.
-            command.extend(["--values", str(app / "dev/values.yaml")])
-            for override in (None, app / "dev/release-b.yaml", app / "dev/image.yaml"):
+            command.extend(["--values", str(app / "dev/values.yaml"), "--values", str(app / "dev/image.yaml")])
+            candidate = ROOT / "examples/release-a-b" / app.name / "release-b.yaml"
+            for override in (None, candidate):
                 if override and not override.exists():
                     continue
                 with self.subTest(workload=app.name, override=override):

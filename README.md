@@ -1,88 +1,89 @@
 # Kubernetes Delivery Platform
 
-Deploy HTTP applications to **GKE Autopilot** with Terraform, Helm and Argo CD. Start with [Hello World](deploy/applications/hello-world/dev/), run the [Go URL shortener](https://github.com/WarriorIcon/go-url-shortener) with PostgreSQL, or [bring your own service](docs/delivery.md#bring-your-own-service).
+Provision **GKE Autopilot** with Terraform and deploy HTTP applications through **Argo CD**. Start with [Hello World](applications/hello-world/dev/), run the [Go URL shortener](https://github.com/WarriorIcon/go-url-shortener) with PostgreSQL, or [bring your own application](docs/delivery.md#bring-your-own-service).
 
-[Follow a release](docs/delivery.md#read-a-hello-world-release) · [Preview locally](#quick-start) · [Deploy on GKE](docs/google-cloud.md) · [Use Cloud Run](docs/cloud-run.md)
+[Preview locally](#quick-start) · [Run on GKE](#run-a-dev-environment) · [Promote an image](#promote-an-image) · [Try Cloud Run](docs/cloud-run.md)
 
 ```mermaid
 flowchart TD
     TF["Terraform · Google Cloud"] --> GKE["GKE Autopilot · VPC and Cloud NAT"]
     GKE --> Install["Helm installs Argo CD"]
     Install --> Root["kdp-root · App of Apps"]
-    Git["Platform repository<br/>Pinned commit"] --> Root
-    Root --> Net["Network Application<br/>Kustomize"]
-    Root --> App["Argo CD Application<br/>Helm · http-application"]
-    Values["Per-app settings<br/>dev/values.yaml"] --> App
-    Net --> Rules["NetworkPolicies"]
-    App --> Workload["Deployment · Service · HPA"]
-    Rules -->|Allow selected callers| Pods["Application pods"]
-    Workload --> Pods
+    Git["Platform repository<br/>Reviewed Git commit"] --> Root
+    Root --> Net["Network policies<br/>Kustomize"]
+    Root --> App["Application per service<br/>Helm · http-application"]
+    Settings["dev/values.yaml · settings<br/>dev/image.yaml · version"] --> App
+    App --> Objects["Deployment · Service · HPA"]
+    Objects --> Pods["Application pods"]
+    Net -->|Allow selected callers| Pods
 ```
 
 ## Find the right file
 
-Start in `deploy/applications/<app>/dev/`. The [app-of-apps chart](deploy/helm/charts/app-of-apps/) registers the selected applications with Argo CD. Both examples use the [http-application chart](deploy/helm/charts/http-application/) to render a Deployment, Service and autoscaler.
+Start in `applications/<app>/dev/`. Each application has two inputs to the same [Helm chart](helm/charts/http-application/).
 
-| Decision | Where to look |
-| --- | --- |
-| Pinned image, port and health checks | [Hello World values](deploy/applications/hello-world/dev/values.yaml) · [URL shortener values](deploy/applications/url-shortener/dev/values.yaml) |
-| CPU and memory | [Chart defaults](deploy/helm/charts/http-application/values.yaml) · Override `resources` in one app’s values |
-| Replica count and CPU target | [Horizontal Pod Autoscaler](deploy/helm/charts/http-application/templates/hpa.yaml) |
-| Deployment strategy | [Rolling update](deploy/helm/charts/http-application/templates/deployment.yaml) is the dev default. [Canary](examples/rollouts/canary/kustomization.yaml) and [blue-green](examples/rollouts/blue-green/kustomization.yaml) are [Argo Rollouts previews](examples/rollouts/). |
-| Allowed callers | [Shared network policy](deploy/kubernetes-baseline/network-policies/base/client-to-http.yaml) · [App-specific overlays](deploy/kubernetes-baseline/network-policies/overlays/) |
-| Service registration | [Argo CD parent](deploy/argocd/bootstrap/root-application.yaml.in) · [Service Application](deploy/helm/charts/app-of-apps/templates/service-application.yaml) |
-| Release A → B → A in dev | [Hello World release B](deploy/applications/hello-world/dev/release-b.yaml) · [Release procedure](docs/delivery.md#promote-and-roll-back) |
-| Google Cloud infrastructure | [Project and state](infra/bootstrap/dev/) · [APIs and IAM](infra/live/dev/foundation/) · [GKE](infra/live/dev/cluster/gke.tf) · [Network](infra/modules/network/) |
+| Application | Which version runs? | How does it run? |
+| --- | --- | --- |
+| Hello World | [image.yaml](applications/hello-world/dev/image.yaml) | [values.yaml](applications/hello-world/dev/values.yaml) |
+| URL shortener | [image.yaml](applications/url-shortener/dev/image.yaml) | [values.yaml](applications/url-shortener/dev/values.yaml) |
 
-A Kustomize **overlay** adapts a shared base. [Hello World](deploy/kubernetes-baseline/network-policies/overlays/hello-world/kustomization.yaml) selects its pods for the shared ingress rule. The [URL shortener](deploy/kubernetes-baseline/network-policies/overlays/url-shortener/kustomization.yaml) also adds PostgreSQL access.
+- [Argo CD bootstrap](argocd/bootstrap/) registers the [parent chart](helm/charts/app-of-apps/). Its [child Application](helm/charts/app-of-apps/templates/service-application.yaml) pairs the settings and image at one Git commit.
+- [Kubernetes baseline](kubernetes-baseline/) sets namespace boundaries. A Kustomize overlay adapts a [shared policy](kubernetes-baseline/network-policies/base/client-to-http.yaml) for one app. The [URL shortener overlay](kubernetes-baseline/network-policies/overlays/url-shortener/) also permits PostgreSQL traffic.
+- [Chart defaults](helm/charts/http-application/values.yaml) set CPU and memory. Override `resources` in the app’s `values.yaml`. The [autoscaler](helm/charts/http-application/templates/hpa.yaml) controls replicas and the [Deployment](helm/charts/http-application/templates/deployment.yaml) sets the rolling update strategy.
+- [Terraform](infra/) manages the [project and state](infra/bootstrap/dev/), [APIs and IAM](infra/live/dev/foundation/), [network](infra/modules/network/) and [cluster](infra/live/dev/cluster/gke.tf).
 
 ## Quick start
 
-Preview the workload manifests on Linux or WSL with Git, Bash, GNU Make, Helm 4, kubectl and Python 3.10+ with PyYAML. These commands work without cloud credentials.
+Preview the Kubernetes resources on Linux or WSL with Git, Bash, GNU Make, Helm 4, kubectl and Python 3.10+ with PyYAML. No cloud credentials are required.
 
 ```bash
 git clone https://github.com/WarriorIcon/kubernetes-delivery-platform.git
 cd kubernetes-delivery-platform
 make preview
-make compare
 make tree WORKLOAD=url-shortener EXTRA_APPS=hello-world
 ```
 
-- **preview** renders a Service, Deployment, autoscaler and ingress rules. It checks resource requests against namespace quota before provisioning.
-- **compare** shows the change from release A to B. Hello World changes the image digest. The Go example changes an allowed origin.
-- **tree** renders the Argo CD children. The example above shows two services with separate ingress policies.
+`make preview` renders Hello World and its network policy and checks namespace capacity. `make tree` shows the Argo CD resources for the selected apps. [Follow the rendered Hello World release](docs/delivery.md#read-a-hello-world-release).
 
 ## Run a dev environment
 
-Complete [one-time project setup](docs/google-cloud.md#new-project) with a private `terraform.tfvars` and `make dev-bootstrap`. The live workflow uses a published commit. **Compute, networking and storage can incur charges.**
+Complete [one-time project setup](docs/google-cloud.md#new-project) with a private `terraform.tfvars` and `make dev-bootstrap`. Use a clean, published commit for deployment. **Compute, networking and storage can incur charges.**
 
 | Goal | Command |
 | --- | --- |
 | Create the cluster and deploy Hello World | `make dev-up` |
-| Or start both services with disposable PostgreSQL | `make dev-up WORKLOAD=url-shortener EXTRA_APPS=hello-world` |
-| See the cluster, Applications and pods | `make dev-status` |
-| Roll out B on the primary service, then restore A | `make promote` then `make rollback` |
-| Reconnect from another checkout | [`make dev-recover`](docs/google-cloud.md#reconnect-after-an-interruption) with the original selection |
-| Remove the services, database disk, cluster and VPC | `make dev-down` |
+| Or deploy both services with disposable PostgreSQL | `make dev-up WORKLOAD=url-shortener EXTRA_APPS=hello-world` |
+| Check the cluster, Applications and pods | `make dev-status` |
+| Reconnect after an interruption | [`make dev-recover`](docs/google-cloud.md#reconnect-after-an-interruption) with the original selection |
+| Retire workloads, database disk, cluster and VPC | `make dev-down` |
 
-Review the Terraform plans and approve the target project before applying. The workflow connects to GKE, applies namespace controls, installs Argo CD, waits for ingress rules and checks the rollout. The [teardown](docs/google-cloud.md#retire-dev-compute) retains the project, budget, foundation and state bucket for reuse.
+Review each Terraform plan before approval. [Dev setup](scripts/dev.sh) connects to GKE, installs namespace controls and Argo CD, checks network policies and verifies the rollout. For the URL shortener, it asks before initializing [PostgreSQL](kubernetes-baseline/databases/postgres.yaml). [Teardown](docs/google-cloud.md#retire-dev-compute) retains the project, budget, foundation and state bucket.
 
-## Optional image promotion
+## Promote an image
+
+Each `image.yaml` records an immutable image digest. By default, Argo CD uses the commit selected at installation. To let the running URL shortener follow reviewed image changes on `main`, [enable image tracking](docs/promotion.md) and start with `make dev-up WORKLOAD=url-shortener TRACK_DEV=true`.
 
 ```mermaid
 flowchart TD
-    App["Go URL shortener repository"] --> CI["GitHub Actions<br/>Build, test and scan"]
-    CI --> GHCR["GitHub Container Registry<br/>ghcr.io/warrioricon/go-url-shortener"]
-    GHCR --> Verify["Anonymous pull and acceptance test"]
-    Verify -->|Opt-in promotion| PR["Platform repository<br/>Dev digest pull request"]
-    PR -->|Merge| File["dev/image.yaml"]
-    File --> Set["Argo CD ApplicationSet"]
-    Set --> Child["Argo CD Application"] --> API["URL shortener Deployment"]
-    GHCR -->|Pull by digest| API
-    API -->|TLS| DB["PostgreSQL StatefulSet<br/>Persistent Disk"]
-    File -.->|Separate PR| Prod["prod/image.yaml<br/>Digest proposal only"]
+    Go["Go URL shortener · GitHub Actions"] --> GHCR["GitHub Container Registry<br/>ghcr.io/warrioricon/go-url-shortener"]
+    GHCR --> Verify["verify-public · pull, test and scan"]
+    Verify -->|Opt-in workflow| PR["Platform pull request<br/>Update dev/image.yaml"]
+    PR -->|Merge| Dev["Dev digest on main"]
+    Dev --> Set["Argo CD ApplicationSet<br/>Image tracking enabled"]
+    Set --> App["Argo CD Application"]
+    App --> Workload["URL shortener · rolling update"]
+    GHCR -->|Pull by digest| Workload
+    Dev -.->|Separate approval| Prod["prod/image.yaml<br/>Production proposal only"]
 ```
 
-By default the URL shortener uses the image in [dev/values.yaml](deploy/applications/url-shortener/dev/values.yaml) at the pinned commit. With [image tracking](docs/promotion.md) enabled, Argo CD overrides only the image from [dev/image.yaml](deploy/applications/url-shortener/dev/image.yaml) on `main`. A separate PR can copy the tested digest to [prod/image.yaml](deploy/applications/url-shortener/prod/image.yaml). Only dev has a cluster. GitHub Actions has no credentials for Google Cloud.
+The [ApplicationSet](helm/charts/app-of-apps/templates/dev-image-applicationset.yaml) follows only the image digest in the approved repository. The chart, settings, permissions and [database migration](applications/url-shortener/dev/migrate.yaml) stay pinned to the installation commit. GitHub Actions has no Google Cloud credentials.
 
-[Make targets](Makefile) · [Dev lifecycle](scripts/dev.sh) · [CI checks](.github/workflows/validate.yml) · [Multi-cluster examples](examples/fleet/) · [Verification record](docs/delivery.md#verification-record)
+To roll back a tracked image, [revert the promotion PR](docs/promotion.md#roll-back-a-tracked-image) and verify the running digest. A [production proposal](applications/url-shortener/prod/image.yaml) records the tested digest for review. This starter kit provisions dev only.
+
+## Examples
+
+- [Release A → B → A](docs/delivery.md#optional-ab-exercise) uses [example overrides](examples/release-a-b/) with a pinned deployment. `make compare` previews the change. `make promote` and `make rollback` switch between these examples within dev.
+- [Canary and blue-green](examples/rollouts/) preview Argo Rollouts locally.
+- [Fleet examples](examples/fleet/) show App of Apps and ApplicationSet patterns across clusters.
+
+[Make targets](Makefile) · [CI checks](.github/workflows/validate.yml) · [Verification record](docs/delivery.md#verification-record)

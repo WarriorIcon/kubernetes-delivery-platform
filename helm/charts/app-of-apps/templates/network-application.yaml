@@ -14,7 +14,7 @@ spec:
   source:
     repoURL: {{ $.Values.repository | quote }}
     targetRevision: {{ $.Values.revision | quote }}
-    path: deploy/kubernetes-baseline/network-policies/overlays/{{ $name }}
+    path: kubernetes-baseline/network-policies/overlays/{{ $name }}
     {{- if $index }}
     # Keep policy names distinct when services share app-dev.
     kustomize:

@@ -13,12 +13,13 @@ spec:
   source:
     repoURL: {{ $.Values.repository | quote }}
     targetRevision: {{ $.Values.revision | quote }}
-    path: deploy/helm/charts/http-application
+    path: helm/charts/http-application
     helm:
       valueFiles:
         - ../../../applications/{{ $name }}/dev/values.yaml
+        - ../../../applications/{{ $name }}/dev/image.yaml
         {{- if and (eq $name $.Values.primary) (eq $.Values.phase "b") }}
-        - ../../../applications/{{ $name }}/dev/release-b.yaml
+        - ../../../examples/release-a-b/{{ $name }}/release-b.yaml
         {{- end }}
   destination:
     server: https://kubernetes.default.svc
