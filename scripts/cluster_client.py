@@ -1,6 +1,5 @@
-"""Bind kubectl to the same verified GKE target used by the platform provider."""
+"""Bind kubectl to the verified GKE endpoint from the active cluster."""
 
-import json
 import os
 from pathlib import Path
 import sys
@@ -10,8 +9,7 @@ import subprocess
 class Client:
     """Construct only after the operator preflight has validated these inputs."""
 
-    def __init__(self, root):
-        cfg = json.loads((root / "live/dev/platform/upstream.auto.tfvars.json").read_text())
+    def __init__(self, cfg):
         self.project = cfg["project_id"]
         self.command = [
             "kubectl", "--kubeconfig=" + cfg["kubeconfig_path"],
@@ -27,14 +25,22 @@ class Client:
         return result.stdout
 
 
-def verified():
+def verified(*, retiring=False):
     """Give database setup and retirement the same target checks as Terraform."""
     os.umask(0o077)
     repo = Path(__file__).resolve().parents[1]
-    if subprocess.run([sys.executable, "-m", "scripts.dev", "preflight", "platform"], cwd=repo).returncode:
-        raise SystemExit("Platform preflight failed. No workload changes made.")
+    # database.py and retire.py can also be invoked directly from the checkout.
+    if not __package__:
+        sys.path.insert(0, str(repo))
+    from scripts.dev import platform_target, verified_project
+
     root = repo / "infra"
-    return root, Client(root)
+    cmd = ["bash", "scripts/namespaces.sh", "verify"]
+    if retiring:
+        cmd[-1] = "inspect"
+    subprocess.run(cmd, cwd=repo, check=True)
+    _, project, bucket = verified_project(root)
+    return root, Client(platform_target(root, project, bucket))
 
 
 # Argo's controller label alone is shared by unrelated Applications.

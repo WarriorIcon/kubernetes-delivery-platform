@@ -1,0 +1,42 @@
+{{- /* Accept only the exact child contracts produced by release preparation.
+       Values are data. Never evaluate supplied text as a template. */ -}}
+{{- if or (ne .Release.Name "kdp-root") (ne .Release.Namespace "argocd") (omit .Values "network" "workload") }}
+  {{- fail "Expected kdp-root in argocd with only network and optional workload inputs." }}
+{{- end }}
+{{- $network := required "Supply the prepared network Application." .Values.network }}
+{{- $git := $network.spec.source }}
+{{- $workload := trimPrefix "deploy/kubernetes-baseline/network-policies/overlays/" $git.path }}
+{{- if or (not (regexMatch "^[a-z]([-a-z0-9]{0,51}[a-z0-9])?$" $workload)) (has $workload (list "network-policy" "kdp-root" "probe" "http-client" "kubernetes")) }}
+  {{- fail "Invalid workload in the network overlay path." }}
+{{- end }}
+{{- if or (not (regexMatch "^https://github[.]com/[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}[.]git$" $git.repoURL)) (not (regexMatch "^[a-f0-9]{40}$" $git.targetRevision)) }}
+  {{- fail "Expected a GitHub repository and full reviewed commit." }}
+{{- end }}
+
+{{- $destination := dict "server" "https://kubernetes.default.svc" "namespace" "app-dev" }}
+{{- $sync := dict "automated" (dict "selfHeal" true "prune" false) "syncOptions" (list "FailOnSharedResource=true" "CreateNamespace=false") }}
+{{- range $role, $child := .Values }}
+  {{- $name := "network-policy" }}
+  {{- $project := "platform-network" }}
+  {{- $source := dict "repoURL" $git.repoURL "targetRevision" $git.targetRevision "path" (printf "deploy/kubernetes-baseline/network-policies/overlays/%s" $workload) }}
+  {{- if eq $role "workload" }}
+    {{- $name = $workload }}
+    {{- $project = "delivery" }}
+    {{- $base := list (printf "../../applications/%s/values.yaml" $name) }}
+    {{- $candidate := append $base (printf "../../applications/%s/release-b.yaml" $name) }}
+    {{- $files := $child.spec.source.helm.valueFiles }}
+    {{- if not (or (deepEqual $files $base) (deepEqual $files $candidate)) }}
+      {{- fail "Expected the selected workload's A or B values files." }}
+    {{- end }}
+    {{- $_ := set $source "path" "deploy/charts/http-service" }}
+    {{- $_ := set $source "helm" (dict "valueFiles" $files) }}
+  {{- end }}
+  {{- $meta := dict "name" $name "namespace" "argocd" "labels" (dict "app.kubernetes.io/managed-by" "kdp-bootstrap") }}
+  {{- $spec := dict "project" $project "source" $source "destination" $destination "syncPolicy" $sync }}
+  {{- $expected := dict "apiVersion" "argoproj.io/v1alpha1" "kind" "Application" "metadata" $meta "spec" $spec }}
+  {{- if ne (mustToJson $child) (mustToJson $expected) }}
+    {{- fail (printf "Unexpected %s Application fields. Check the reviewed release." $role) }}
+  {{- end }}
+---
+{{ toYaml $child }}
+{{- end }}

@@ -5,6 +5,10 @@ metadata:
   name: workload-reconciler
   namespace: app-dev
 rules:
+  # Cache child Applications across all registered namespaces.
+  - apiGroups: [argoproj.io]
+    resources: [applications]
+    verbs: [list, watch]
   - apiGroups: [apps]
     resources: [deployments]
     verbs: [get, list, watch, create, update, patch, delete]

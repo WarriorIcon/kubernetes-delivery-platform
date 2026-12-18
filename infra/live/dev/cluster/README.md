@@ -1,5 +1,11 @@
 # GKE configuration
 
+[gke.tf](gke.tf) connects the [network](../../../modules/network/README.md) to the
+[GKE cluster](../../../modules/gke-cluster/gke_cluster.tf). The [backend](backend.tf)
+selects the `dev/cluster` prefix. [Initialization](../../../../scripts/dev.py) supplies
+the bootstrap bucket and writes the project ID and foundation node identity to
+the ignored `upstream.auto.tfvars.json` for planning.
+
 ## Choose GKE placement
 
 The default is **regional Autopilot in `us-central1`**. No extra file is required. GKE selects and manages worker capacity as pods are scheduled. The [cluster module](../../../modules/gke-cluster/) applies a dedicated node identity, private nodes, DNS-only control plane access and a VPC with Cloud NAT.
@@ -28,11 +34,11 @@ Standard derives the region from the zone and uses a fixed worker pool with auto
 | CPU and memory | Workload manifests | 100m CPU and 128 MiB requested per API pod. [Autopilot may adjust requests](https://docs.cloud.google.com/kubernetes-engine/docs/concepts/autopilot-resource-requests). |
 | Rightsizing | Operator | [Optional VPA recommendations](../../../../docs/delivery.md#inspect-scaling) for the Go API. No automatic resizing. |
 
-The [application quota](../../../../deploy/platform/namespaces/base/quota.yaml) allows eight pods, two requested CPUs and 4 GiB of requested memory. Size for the HPA maximum, one surge pod, terminating pods and the probe. Check database connection limits before increasing replicas. [GKE pricing](https://cloud.google.com/kubernetes-engine/pricing) distinguishes the management fee from compute. Budget separately for storage, addresses, NAT and traffic.
+The [application quota](../../../../deploy/kubernetes-baseline/namespaces/base/quota.yaml) allows eight pods, two requested CPUs and 4 GiB of requested memory. Size for the HPA maximum, one surge pod, terminating pods and the probe. Check database connection limits before increasing replicas. [GKE pricing](https://cloud.google.com/kubernetes-engine/pricing) distinguishes the management fee from compute. Budget separately for storage, addresses, NAT and traffic.
 
 ## Upgrade from bootstrap settings
 
 1. If you have only bootstrapped the project, remove the old `gke` block from the ignored bootstrap inputs. Keep Autopilot defaults or move any required Standard settings into this root as shown above.
 2. Review a fresh bootstrap plan. Expect only removal of the obsolete `gke` output and no managed resource changes. Apply the reviewed output change and verify a clean plan. Do not repeat state migration.
 3. Existing Standard cluster? Preserve its original zone, worker count and machine type and explicitly set `mode = "standard"` **before planning**. Verify the original backend and require a no-replacement plan. Do not apply Autopilot defaults over an existing cluster.
-4. A running Standard deployment with legacy `zone` platform inputs should finish retirement on its previous reviewed version. For an empty platform state, follow the [guarded rebuild procedure](../../../../docs/google-cloud.md#retire-dev-compute) to update the location and verified endpoint. Do not discard the previous inputs to bypass a mismatch.
+4. If an earlier version of Terraform manages Kubernetes objects, retire that deployment on the original revision first. The [new workflow](../../../../docs/google-cloud.md#retire-dev-compute) requires empty or unused legacy namespace state.

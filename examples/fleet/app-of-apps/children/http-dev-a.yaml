@@ -1,0 +1,22 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: http-dev-a
+  namespace: argocd
+spec:
+  project: fleet-http
+  destination:
+    server: https://dev-a.example.invalid
+    namespace: app-dev
+  source:
+    repoURL: https://github.com/WarriorIcon/kubernetes-delivery-platform.git
+    targetRevision: e18af70e134f28bcdf5c7ae864e6ba050ff3674c
+    path: deploy/charts/http-service
+    helm:
+      releaseName: http-service
+      valueFiles: [../../applications/http-service/values.yaml]
+  syncPolicy:
+    automated:
+      selfHeal: true
+      prune: false
+    syncOptions: [FailOnSharedResource=true, CreateNamespace=false]

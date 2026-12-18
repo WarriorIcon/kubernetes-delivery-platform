@@ -69,8 +69,7 @@ redisSecretInit:
     requests: {cpu: 50m, memory: 128Mi}
     limits: {cpu: 500m, memory: 256Mi}
 
-# The operator creates both Applications directly. This chart always renders
-# the ApplicationSet Deployment, so leave it scaled to zero.
+# The dev root owns two children. Enable the generator only for a separate fleet.
 applicationSet:
   replicas: 0
   resources:

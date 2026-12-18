@@ -1,0 +1,5 @@
+apiVersion: v2
+name: kdp-root
+description: Register the network Application before enabling the selected HTTP workload
+type: application
+version: 0.1.0

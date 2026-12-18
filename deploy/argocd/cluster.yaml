@@ -11,6 +11,6 @@ metadata:
 stringData:
   name: in-cluster
   server: https://kubernetes.default.svc
-  namespaces: app-dev
+  namespaces: argocd,app-dev
   clusterResources: "false"
   config: "{}"

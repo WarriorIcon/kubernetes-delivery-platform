@@ -34,6 +34,9 @@ metadata:
 rules:
   # The 3.6 controller caches resource kinds across all registered namespaces.
   # A forbidden list in one namespace can hide that kind in the other.
+  - apiGroups: [argoproj.io]
+    resources: [applications]
+    verbs: [list, watch]
   - apiGroups: [apps]
     resources: [deployments, replicasets]
     verbs: [list, watch]
@@ -66,3 +69,28 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: network-policy-reconciler
+---
+# The dashboard lists core Events for a selected policy. Events are namespace-wide.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: dashboard-events
+  namespace: data-dev
+rules:
+  - apiGroups: [""]
+    resources: [events]
+    verbs: [list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: dashboard-events
+  namespace: data-dev
+subjects:
+  - kind: ServiceAccount
+    name: argocd-server
+    namespace: argocd
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: dashboard-events

@@ -1,6 +1,7 @@
-"""Retire the disposable workload before Terraform removes its namespaces."""
+"""Detach Argo CD and retire the disposable workload before namespace removal."""
 
 import json
+import subprocess
 import sys
 
 
@@ -18,6 +19,7 @@ CLAIM = "data-postgres-0"
 MANAGER = "kdp-bootstrap"
 OWNER = "app.kubernetes.io/managed-by"
 POLICY_APP = "network-policy"
+ROOT_APP = "kdp-root"
 DB_POLICIES = {(DB, "api-to-database"), (DB, "migrate-to-database")}
 
 
@@ -45,33 +47,43 @@ def _applications(kube):
     return json.loads(kube("-n", "argocd", "get", ARGO, "-o", "json"))["items"]
 
 
-def _matches_source(source, name, workload, lock):
-    # Only A and B from the reviewed commit are valid teardown targets.
-    base = {"repoURL": lock["repo"], "targetRevision": lock["revision"]}
-    if name == POLICY_APP:
-        return source == {**base, "path": f"{release.OVERLAYS}/{workload}"}
-    return any(source == {**base, "path": release.CHART, "helm": {"valueFiles": release.value_files(workload, phase)}}
-               for phase in (("a", "b") if lock["candidate"] else ("a",)))
+def _matches_release(apps, workload, lock):
+    """All remaining Applications must belong to one approved release phase."""
+    phases = ("network", "a", "b") if lock["candidate"] else ("network", "a")
+    for phase in phases:
+        root = release.root_source(lock, phase)
+        children = root["helm"]["valuesObject"]
+        expected = {ROOT_APP: root, POLICY_APP: children["network"]["spec"]["source"]}
+        if phase != "network":
+            expected[workload] = children["workload"]["spec"]["source"]
+        if all(name in expected and source == expected[name] for name, (_, source) in apps.items()):
+            return True
+    return False
 
 
 def _check_applications(kube, workload, lock):
-    # Either Application may already be absent after a partial install or teardown.
-    projects = {workload: "delivery", POLICY_APP: "platform-network"}
-    names = set()
+    # Missing Applications are allowed during partial installation or a teardown retry.
+    projects = {ROOT_APP: "platform-root", workload: "delivery", POLICY_APP: "platform-network"}
+    apps = {}
     for app in _applications(kube):
         meta, spec = app["metadata"], app["spec"]
         name = meta["name"]
-        source = spec.get("source", {})
-        destination = spec.get("destination", {})
-        if (name not in projects or name in names or meta.get("namespace") != "argocd"
-                or meta.get("finalizers") or meta.get("labels", {}).get(OWNER) != MANAGER
+        namespace = "argocd" if name == ROOT_APP else APP
+        tracking = None if name == ROOT_APP else f"{ROOT_APP}:argoproj.io/Application:argocd/{name}"
+        operation = (app.get("status") or {}).get("operationState")
+        phase = (operation or {}).get("phase")
+        if app.get("operation") is not None or phase in ("Running", "Terminating") or meta.get("deletionTimestamp"):
+            raise SystemExit("Wait for the active Argo CD operation or deletion to finish.")
+        if (name not in projects or name in apps or not meta.get("uid") or meta.get("namespace") != "argocd"
+                or meta.get("finalizers") or meta.get("ownerReferences") or (meta.get("labels") or {}).get(OWNER) != MANAGER
+                or (meta.get("annotations") or {}).get("argocd.argoproj.io/tracking-id") != tracking
                 or spec.get("project") != projects[name] or spec.get("sources")
-                or destination != {"server": "https://kubernetes.default.svc", "namespace": APP}):
+                or spec.get("destination") != {"server": "https://kubernetes.default.svc", "namespace": namespace}):
             raise SystemExit("Review Argo CD Application ownership, project, release and finalizers.")
-        if not _matches_source(source, name, workload, lock):
-            raise SystemExit("Review the Application source for the selected workload.")
-        names.add(name)
-    return names
+        apps[name] = meta["uid"], spec.get("source")
+    if apps and not _matches_release(apps, workload, lock):
+        raise SystemExit("Review the Application sources for the selected workload and release phase.")
+    return apps
 
 
 def _policies(kube, lock=None):
@@ -174,7 +186,7 @@ def retire(kube, project, lock):
     print("Retiring", workload, "in project", project)
     if postgres:
         print("Deleting data-postgres-0 permanently destroys the database and the underlying disk.")
-    if input("Type the dev project ID to confirm permanent deletion: ") != project:
+    if input("Type the project ID to remove these workloads and any database disk (project stays): ") != project:
         raise SystemExit("Cancelled.")
 
     _check_vpa(kube)
@@ -188,9 +200,13 @@ def retire(kube, project, lock):
         _check_inventory(kube, DB)
     for target in resources + (SECRETS if postgres else ()):
         owned(kube, *target)
-    for name in (workload, POLICY_APP):
+    # Stop parent reconciliation first. Recheck child identities after each blocking delete.
+    for name in (ROOT_APP, workload, POLICY_APP):
         if name in apps:
+            if _check_applications(kube, workload, lock) != apps:
+                raise SystemExit("Applications changed during retirement. Inspect the remaining resources.")
             _delete(kube, "argocd", ARGO + "/" + name, cascade="orphan")
+            del apps[name]
     if _applications(kube):
         raise SystemExit("Argo CD still has an Application. Stop before removing workloads.")
     for namespace, resource, manager in resources:
@@ -208,11 +224,18 @@ def retire(kube, project, lock):
     if kube("-n", DB, "get", "pod/postgres-0", "--ignore-not-found", "-o", "name").strip():
         raise SystemExit("Wait for postgres-0 to terminate before releasing storage.")
 
-    if storage != _storage(kube):
-        raise SystemExit("Storage changed during teardown. Recheck the claim and retry.")
     uid, volume = storage
     if uid:
-        _delete(kube, DB, "pvc/" + CLAIM)
+        # Check all namespaces again before releasing the only copy of the data.
+        subprocess.run(["bash", "scripts/namespaces.sh", "inspect", "--before-pvc"], check=True)
+    if storage != _storage(kube):
+        raise SystemExit("Storage changed during teardown. Recheck the claim and retry.")
+    if uid:
+        # A replacement claim with the same name must survive a stale deletion request.
+        options = {"apiVersion": "v1", "kind": "DeleteOptions", "preconditions": {"uid": uid}}
+        kube("delete", "--raw", f"/api/v1/namespaces/{DB}/persistentvolumeclaims/{CLAIM}",
+             "-f", "-", stdin=json.dumps(options))
+        kube("-n", DB, "wait", "--for=delete", "pvc/" + CLAIM, "--timeout=3m")
     if volume:
         kube("wait", "--for=delete", "pv/" + volume, "--timeout=4m")
     assert_retired(kube)
@@ -225,6 +248,6 @@ def retire(kube, project, lock):
 if __name__ == "__main__":
     from cluster_client import verified
 
-    root, kube = verified()
+    root, kube = verified(retiring=True)
     lock = release.load(root)
     retire(kube, kube.project, lock)

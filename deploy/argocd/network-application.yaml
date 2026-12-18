@@ -11,7 +11,7 @@ spec:
   source:
     repoURL: https://github.com/WarriorIcon/kubernetes-delivery-platform.git
     targetRevision: REPLACE_WITH_REVIEWED_COMMIT
-    path: deploy/platform/overlays/REPLACE_WITH_WORKLOAD
+    path: deploy/kubernetes-baseline/network-policies/overlays/REPLACE_WITH_WORKLOAD
   destination:
     server: https://kubernetes.default.svc
     namespace: app-dev

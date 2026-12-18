@@ -9,7 +9,7 @@ shared by the GKE and Cloud Run paths. Edit only the ignored
 | --- | --- |
 | [terraform.tfvars.example](terraform.tfvars.example) | Example values copied into a private `terraform.tfvars`. Replace both sample IDs. |
 | [variables.tf](variables.tf) | Types, defaults and validation for naming and budget inputs. |
-| [main.tf](main.tf) | Project module, billing association, labels and the Storage, IAM and Billing Budgets APIs. |
+| [project.tf](project.tf) | Project module, billing association, labels and the Storage, IAM and Billing Budgets APIs. |
 | [providers.tf](providers.tf) | Default user credentials and a dedicated quota project for the Budget API. |
 | [budget.tf](budget.tf) | Project number filter and 50%, 90%, 100% actual-spend notifications. |
 | [state_bucket.tf](state_bucket.tf) | Private, versioned state bucket with deletion protection. |
@@ -27,9 +27,9 @@ Lifecycle cleanup applies to archived generations after 30 days and five
 newer generations. A bucket-wide retention lock could prevent Terraform
 from releasing its state lock.
 
-New projects start with local state. After the bucket exists, copy
-`backend.tf.example` to the ignored `backend.gcs.tf` and follow the migration
-in the [guide](../../../docs/google-cloud.md). For an existing project,
+For a new project, `make dev-bootstrap` saves a private backup, activates the
+ignored `backend.gcs.tf` and asks Terraform to migrate the initial local state.
+See the [one-time setup](../../../docs/google-cloud.md#new-project). For an existing project,
 reconnect to the correct bucket **before** planning.
 
 [Cluster settings](../../live/dev/cluster/README.md#choose-gke-placement) live

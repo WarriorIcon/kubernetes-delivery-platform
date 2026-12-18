@@ -30,8 +30,9 @@ echo "Verified Argo CD chart $version and its namespace restrictions."
 # Install on a clean baseline. The workload is a separate operator decision.
 source scripts/cluster.sh
 # Only the operator creates deny rules, quotas and observer Roles. No application runs yet.
-kdev create -k deploy/platform/namespaces/app-dev
-if [[ $storage == postgres ]]; then kdev create -k deploy/platform/namespaces/data-dev; fi
+[[ -z ${WORKLOAD:-} || $workload == "$WORKLOAD" ]] || { echo 'WORKLOAD differs from the release lock.' >&2; exit 1; }
+python3 -m scripts.dev init platform
+bash scripts/namespaces.sh install
 check_baseline
 if [[ $storage == postgres ]]; then kdev get storageclass standard-rwo; fi
 kdev create namespace argocd
@@ -42,10 +43,11 @@ kdev wait --for=condition=Established --timeout=90s \
 kdev create -f deploy/argocd/access.yaml
 kdev create -f deploy/argocd/network-access.yaml
 if [[ $storage == postgres ]]; then kdev create -f deploy/argocd/network-db-access.yaml; fi
+kdev create -f deploy/argocd/root-access.yaml
 kdev create -f "$argo/cluster.yaml"
 helm install "${args[@]}" --wait --timeout 12m \
   --kubeconfig "$KUBECONFIG" --kube-context "$ctx" --kube-apiserver "$server"
-kdev create -f "$argo/project.yaml" -f "$argo/network-project.yaml"
+kdev create -f "$argo/project.yaml" -f "$argo/network-project.yaml" -f "$argo/root-project.yaml"
 check_baseline
-kdev create -f "$argo/network-application.yaml"
+kdev create -f "$argo/root.yaml"
 wait_network

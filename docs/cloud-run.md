@@ -1,6 +1,6 @@
 # Roll out and roll back on Cloud Run
 
-[Bootstrap a project and migrate its state](google-cloud.md) first. This independent [Terraform root](../infra/live/dev/cloud-run/main.tf) defaults to two versions of Google's hello-app in `us-central1`. It runs without GKE, Argo CD or a VPC attachment. Keep the same Bash terminal open, review each plan privately and stop on errors. Saved plans apply immediately.
+[Bootstrap a project and migrate its state](google-cloud.md) first. This independent [Terraform root](../infra/live/dev/cloud-run/cloud_run.tf) defaults to two versions of Google's hello-app in `us-central1`. It runs without GKE, Argo CD or a VPC attachment. Keep the same Bash terminal open, review each plan privately and stop on errors. Saved plans apply immediately.
 
 You need permission to enable APIs, manage and invoke the service, and create and act as its runtime identity. Install the [Cloud Run proxy](https://docs.cloud.google.com/sdk/gcloud/reference/run/services/proxy). Check [pricing](https://cloud.google.com/run/pricing) and set a stop time. Scaling to zero and the two-instance maximum offer no spending cap.
 

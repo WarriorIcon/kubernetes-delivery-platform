@@ -1,0 +1,24 @@
+# The private release fills in the reviewed repository, Git commit and child Applications.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: kdp-root
+  namespace: argocd
+  labels:
+    app.kubernetes.io/managed-by: kdp-bootstrap
+spec:
+  project: platform-root
+  source:
+    repoURL: https://github.com/WarriorIcon/kubernetes-delivery-platform.git
+    targetRevision: REPLACE_WITH_REVIEWED_COMMIT
+    path: deploy/argocd/root
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: argocd
+  syncPolicy:
+    automated:
+      selfHeal: true
+      prune: false
+    syncOptions:
+      - FailOnSharedResource=true
+      - CreateNamespace=false

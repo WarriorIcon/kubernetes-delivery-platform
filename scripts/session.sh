@@ -8,7 +8,6 @@ run="$PWD/infra"
 boot="$run/bootstrap/dev"
 foundation="$run/live/dev/foundation"
 cluster="$run/live/dev/cluster"
-platform="$run/live/dev/platform"
 # Python and Bash select the same per-checkout profile outside Git.
 dev=$(python3 -c 'from scripts.identity import private_dir; print(private_dir())') || return 1
 argo="$dev/argo-install"

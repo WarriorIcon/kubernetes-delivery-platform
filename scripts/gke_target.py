@@ -35,7 +35,7 @@ def verify_target(kubeconfig, project, location, name):
     ):
         raise SystemExit("Expected the dev cluster, project and location.")
 
-    # Follow the same named context as the Terraform provider, regardless of current-context.
+    # Use the named GKE context regardless of the current context.
     view = _read(["kubectl", "config", "view", f"--kubeconfig={path}", "-o", "json"])
     try:
         config = json.loads(view)

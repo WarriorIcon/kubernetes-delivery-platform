@@ -1,0 +1,35 @@
+# Render privately with an administrator-controlled source and its full commit.
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: fleet-bootstrap
+  namespace: argocd
+spec:
+  sourceRepos: ["REVIEWED_ADMIN_REPOSITORY"]
+  destinations:
+    - server: https://kubernetes.default.svc
+      namespace: argocd
+  clusterResourceBlacklist:
+    - {group: "*", kind: "*"}
+  namespaceResourceWhitelist:
+    - {group: argoproj.io, kind: Application}
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: fleet-root
+  namespace: argocd
+spec:
+  project: fleet-bootstrap
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: argocd
+  source:
+    repoURL: "REVIEWED_ADMIN_REPOSITORY"
+    targetRevision: "REVIEWED_ADMIN_COMMIT"
+    path: examples/fleet/app-of-apps/children
+    directory:
+      recurse: false
+  # The administrator reviews and syncs the parent manually.
+  syncPolicy:
+    syncOptions: [FailOnSharedResource=true, CreateNamespace=false]

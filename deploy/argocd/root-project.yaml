@@ -1,0 +1,17 @@
+# Only platform administrators may change the approved root chart or revision.
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: platform-root
+  namespace: argocd
+spec:
+  description: Register the reviewed network and workload Applications
+  sourceRepos:
+    - https://github.com/WarriorIcon/kubernetes-delivery-platform.git
+  destinations:
+    - server: https://kubernetes.default.svc
+      namespace: argocd
+  clusterResourceWhitelist: []
+  namespaceResourceWhitelist:
+    - group: argoproj.io
+      kind: Application

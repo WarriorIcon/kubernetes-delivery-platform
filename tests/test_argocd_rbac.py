@@ -14,7 +14,7 @@ class ArgoAccessTests(unittest.TestCase):
     def test_cluster_template_uses_the_local_identity(self):
         cluster = yaml.safe_load((ARGO / "cluster.yaml").read_text())
         self.assertEqual(cluster["stringData"], {
-            "name": "in-cluster", "namespaces": "app-dev", "clusterResources": "false",
+            "name": "in-cluster", "namespaces": "argocd,app-dev", "clusterResources": "false",
             "server": "https://kubernetes.default.svc", "config": "{}",
         })
 
@@ -45,8 +45,16 @@ class ArgoAccessTests(unittest.TestCase):
         self.assertEqual(self.grants("access.yaml", "app-dev"), {
             "argocd-server": {(*res, ()): READ for res in visible},
             "argocd-application-controller": {
-                (*res, ()): reconcile if res in managed else READ for res in visible
+                **{(*res, ()): reconcile if res in managed else READ for res in visible},
+                ("argoproj.io", "applications", ()): {"list", "watch"},
             },
+        })
+
+    def test_root_only_adds_controller_cache_reads(self):
+        monitored = {("apps", "replicasets"), ("", "pods"), ("", "services"),
+                     ("autoscaling", "horizontalpodautoscalers"), ("networking.k8s.io", "networkpolicies")}
+        self.assertEqual(self.grants("root-access.yaml", "argocd"), {
+            "argocd-application-controller": {(*res, ()): {"list", "watch"} for res in monitored},
         })
 
     def test_policy_grants_exclude_deletion_and_changes_to_default_deny(self):
@@ -60,10 +68,13 @@ class ArgoAccessTests(unittest.TestCase):
                 cache = {}
                 if namespace == "data-dev":
                     kinds = {("", "services"), ("", "pods"), ("apps", "deployments"),
-                             ("apps", "replicasets"), ("autoscaling", "horizontalpodautoscalers")}
+                             ("apps", "replicasets"), ("autoscaling", "horizontalpodautoscalers"),
+                             ("argoproj.io", "applications")}
                     cache = {(*kind, ()): {"list", "watch"} for kind in kinds}
                 self.assertEqual(self.grants(filename, namespace), {
-                    "argocd-server": {policies: READ},
+                    "argocd-server": {policies: READ, **(
+                        {("", "events", ()): {"list"}} if namespace == "data-dev" else {}
+                    )},
                     "argocd-application-controller": {
                         **cache, policies: READ | {"create"},
                         ("networking.k8s.io", "networkpolicies", names): {"patch", "update"},

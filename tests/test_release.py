@@ -1,6 +1,7 @@
 """Test release locks and anonymous registry access without network or credentials."""
 
 from contextlib import redirect_stderr, redirect_stdout
+from copy import deepcopy
 from hashlib import sha256
 import io
 import json
@@ -20,7 +21,7 @@ REPO = "https://github.com/example-owner/demo-platform.git"
 REVISION = "1" * 40
 PACKAGE = "example-owner/orders"
 APP = "deploy/applications/orders"
-OVERLAY = "deploy/platform/overlays/orders"
+OVERLAY = "deploy/kubernetes-baseline/network-policies/overlays/orders"
 VALUES = "../../applications/orders/values.yaml"
 CANDIDATE = "../../applications/orders/release-b.yaml"
 DESCRIPTOR = {"digest": "sha256:" + "a" * 64}
@@ -74,6 +75,54 @@ class ReleaseTests(unittest.TestCase):
 
     def prepare(self):
         return release.prepare(self.root, REPO, "orders")
+
+    def synced_tree(self, phase):
+        root = release.root_source(self.expected, phase)
+        sources = {"kdp-root": root}
+        for child in root["helm"]["valuesObject"].values():
+            sources[child["metadata"]["name"]] = child["spec"]["source"]
+        return {
+            name: {
+                "metadata": {"name": name},
+                "spec": {"source": deepcopy(source)},
+                "status": {
+                    "health": {"status": "Healthy"},
+                    "sync": {"status": "Synced", "revision": REVISION,
+                             "comparedTo": {"source": deepcopy(source)}},
+                },
+            } for name, source in sources.items()
+        }
+
+    def test_synced_tree_requires_complete_selected_release(self):
+        self.fixture(candidate={})
+        for phase in ("network", "a", "b"):
+            apps = self.synced_tree(phase)
+            self.assertEqual(release.verify_sync(self.expected, "current", apps.values()), phase)
+            if phase != "network":
+                self.assertEqual(release.verify_sync(self.expected, phase, apps.values()), phase)
+            with self.assertRaises(SystemExit):
+                release.verify_sync(self.expected, "b" if phase == "a" else "a", apps.values())
+            del apps["network-policy"]
+            with self.assertRaises(SystemExit):
+                release.verify_sync(self.expected, "current", apps.values())
+
+    def test_same_commit_cannot_mask_wrong_desired_or_compared_sources(self):
+        self.fixture(candidate={})
+        for name, change in (
+            ("kdp-root", release.root_source(self.expected, "a")),
+            ("network-policy", {"path": "other"}),
+            ("orders", {"helm": {"valueFiles": [CANDIDATE]}}),
+            ("orders", {"helm": {"valueFiles": [CANDIDATE, VALUES]}}),
+            ("orders", {"helm": {"valueFiles": ["other", VALUES, CANDIDATE]}}),
+        ):
+            for desired in (True, False):
+                with self.subTest(name=name, change=change, desired=desired):
+                    apps = self.synced_tree("b")
+                    app = apps[name]
+                    state = app["spec"] if desired else app["status"]["sync"]["comparedTo"]
+                    state["source"].update(change)
+                    with self.assertRaises(SystemExit):
+                        release.verify_sync(self.expected, "b", apps.values())
 
     def test_separate_checkouts_never_reuse_a_release_lock(self):
         self.prepare()
@@ -175,7 +224,7 @@ class ReleaseTests(unittest.TestCase):
             [name for name in self.names if name.startswith(release.CHART + "/")],
         )
         self.assertIn(f"{OVERLAY}/kustomization.yaml", self.names)
-        self.assertIn("deploy/platform/base/kustomization.yaml", self.names)
+        self.assertIn("deploy/kubernetes-baseline/network-policies/base/kustomization.yaml", self.names)
         self.assertNotIn(f"{APP}/release-b.yaml", self.names)
         self.assertNotIn(f"{APP}/migrate.yaml", self.names)
         self.assertNotIn(f"{OVERLAY}/postgres.yaml", self.names)
@@ -230,7 +279,12 @@ class ReleaseTests(unittest.TestCase):
             release.stage_argo(self.root, self.expected)
             release.stage_argo(self.root, self.expected)  # Reuse the three verified CRDs.
         checks = (cache / "SHA256SUMS").read_text().splitlines()
-        self.assertEqual(len(checks), 10)
+        self.assertEqual({line.split()[1] for line in checks}, {
+            "application-crd.yaml", "applicationset-crd.yaml", "appproject-crd.yaml",
+            "project.yaml", "network-project.yaml", "root-project.yaml", "cluster.yaml",
+            "root.yaml", "network-application.yaml", "application.yaml",
+            "deploy.yaml", "promote.yaml", "rollback.yaml",
+        })
         for check in checks:
             digest, name = check.split()
             self.assertEqual(sha256((cache / name).read_bytes()).hexdigest(), digest)
@@ -266,7 +320,7 @@ class ReleaseTests(unittest.TestCase):
         project = yaml.safe_load((cache / "network-project.yaml").read_text())
         app = yaml.safe_load((cache / "network-application.yaml").read_text())
         cluster = yaml.safe_load((cache / "cluster.yaml").read_text())
-        self.assertEqual(cluster["stringData"]["namespaces"], ",".join(namespaces))
+        self.assertEqual(cluster["stringData"]["namespaces"], ",".join(["argocd", *namespaces]))
         self.assertEqual(cluster["stringData"]["clusterResources"], "false")
         self.assertEqual(project["metadata"]["name"], "platform-network")
         self.assertEqual(project["spec"]["sourceRepos"], [REPO])
@@ -322,8 +376,15 @@ class ReleaseTests(unittest.TestCase):
         cache = self.argo_fixture()
         with redirect_stdout(io.StringIO()):
             release.stage_argo(self.root, self.expected)
-        spec = yaml.safe_load((cache / "application.yaml").read_text())["spec"]
-        for name, values in (("promote.yaml", [VALUES, CANDIDATE]), ("rollback.yaml", [VALUES])):
+        parent = yaml.safe_load((cache / "root.yaml").read_text())
+        spec = parent["spec"]
+        self.assertEqual(parent["metadata"]["name"], "kdp-root")
+        self.assertEqual(spec["destination"]["namespace"], "argocd")
+        self.assertEqual(spec["project"], "platform-root")
+        network = spec["source"]["helm"]["valuesObject"]["network"]
+        self.assertNotIn("workload", spec["source"]["helm"]["valuesObject"])
+        for name, values in (("deploy.yaml", [VALUES]), ("promote.yaml", [VALUES, CANDIDATE]),
+                             ("rollback.yaml", [VALUES])):
             ops = yaml.safe_load((cache / name).read_text())
             self.assertEqual([op["op"] for op in ops], ["test"] * 4 + ["replace"])
             self.assertEqual({op["path"]: op["value"] for op in ops[:-1]}, {
@@ -331,23 +392,28 @@ class ReleaseTests(unittest.TestCase):
                 "/spec/project": spec["project"], "/spec/destination": spec["destination"],
                 "/spec/source": spec["source"],
             })
-            self.assertEqual(ops[-1]["path"], "/spec/source/helm/valueFiles")
-            self.assertEqual(ops[-1]["value"], values)
-            spec["source"]["helm"]["valueFiles"] = values
+            self.assertEqual(ops[-1]["path"], "/spec/source")
+            spec["source"] = ops[-1]["value"]
+            children = spec["source"]["helm"]["valuesObject"]
+            self.assertEqual(children["network"], network)
+            self.assertEqual(children["workload"]["spec"]["source"]["helm"]["valueFiles"], values)
 
-    def test_repin_changes_only_the_revision_of_the_expected_application(self):
+    def test_repin_moves_the_root_and_both_children_together(self):
         self.argo_fixture()
         with redirect_stdout(io.StringIO()):
             release.stage_argo(self.root, self.expected)
         previous = "2" * 40
         diff = f"{APP}/values.yaml"
         tree = f"100644 blob {REVISION}\t{diff}"
-        self.head.side_effect = [diff, tree, diff, tree]
-        for target, path in (("network", OVERLAY), ("workload", release.CHART)):
-            ops = release.revision_patch(self.root, self.expected, previous, target)
-            self.assertEqual(ops[-2]["value"]["targetRevision"], previous)
-            self.assertEqual(ops[-2]["value"]["path"], path)
-            self.assertEqual(ops[-1], {"op": "replace", "path": "/spec/source/targetRevision", "value": REVISION})
+        self.head.side_effect = [diff, tree]
+        ops = release.revision_patch(self.root, self.expected, previous)
+        self.assertEqual(ops[-1]["path"], "/spec/source")
+        for op, sha in ((ops[-2], previous), (ops[-1], REVISION)):
+            source = op["value"]
+            self.assertEqual(source["targetRevision"], sha)
+            self.assertEqual(source["path"], "deploy/argocd/root")
+            for child in source["helm"]["valuesObject"].values():
+                self.assertEqual(child["spec"]["source"]["targetRevision"], sha)
         for unsafe in ("", tree.replace("100644", "120000"), tree.replace("values.yaml", "release-b.yaml")):
             self.head.side_effect = [diff, unsafe]
             with self.assertRaises(SystemExit):
@@ -355,11 +421,11 @@ class ReleaseTests(unittest.TestCase):
         self.head.side_effect = None
         self.head.return_value = diff
         with self.assertRaises(SystemExit):
-            release.revision_patch(self.root, dict(self.expected, postgres=True), previous, "workload")
-        for other in ("", "scripts/dev.py", "deploy/applications/other/values.yaml", "deploy/platform/base/extra.yaml"):
+            release.revision_patch(self.root, dict(self.expected, postgres=True), previous)
+        for other in ("", "scripts/dev.py", "deploy/applications/other/values.yaml", "deploy/kubernetes-baseline/network-policies/base/extra.yaml"):
             self.head.return_value = other
             with self.assertRaises(SystemExit):
-                release.revision_patch(self.root, self.expected, previous, "workload")
+                release.revision_patch(self.root, self.expected, previous)
 
     def test_malformed_inputs_stop_before_network(self):
         for repo in (REPO[:-4], REPO + "?token=marker", "https://github.com/../demo.git",

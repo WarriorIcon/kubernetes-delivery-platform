@@ -1,0 +1,39 @@
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: fleet-http
+  namespace: argocd
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  generators:
+    - clusters:
+        selector:
+          matchLabels:
+            argocd.argoproj.io/secret-type: cluster
+            kdp.example/environment: dev
+            kdp.example/http-service: enabled
+  # Losing a registration must not cascade deletion to the remote workload.
+  syncPolicy:
+    preserveResourcesOnDeletion: true
+  template:
+    metadata:
+      name: 'http-{{ .nameNormalized }}'
+    spec:
+      project: fleet-http
+      destination:
+        server: '{{ .server }}'
+        namespace: app-dev
+      source:
+        repoURL: https://github.com/WarriorIcon/kubernetes-delivery-platform.git
+        targetRevision: e18af70e134f28bcdf5c7ae864e6ba050ff3674c
+        path: deploy/charts/http-service
+        helm:
+          # Keep the Service, pod labels and ingress selector aligned across clusters.
+          releaseName: http-service
+          valueFiles: [../../applications/http-service/values.yaml]
+      syncPolicy:
+        automated:
+          selfHeal: true
+          prune: false
+        syncOptions: [FailOnSharedResource=true, CreateNamespace=false]

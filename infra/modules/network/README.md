@@ -1,7 +1,7 @@
 # GKE network
 
-Create a custom VPC, one regional subnet and Cloud NAT for private workers.
-The [dev cluster root](../../live/dev/cluster/main.tf) owns the network and the
+Create a [custom VPC](vpc.tf), one [regional subnet](subnets.tf) and [Cloud NAT](nat.tf) for private workers.
+The [dev cluster root](../../live/dev/cluster/gke.tf) owns the network and the
 cluster together so it can retire the egress gateway with its consumers.
 
 ## Usage
@@ -23,12 +23,15 @@ the cluster zone. The Compute Engine API must be enabled. Optional `address_spac
 defaults to `10.42.0.0/16`. Select a dedicated IPv4 /16 that avoids overlaps with
 connected networks.
 
-| Allocation | Default CIDR |
-| --- | --- |
-| Nodes, primary subnet range | `10.42.0.0/24` |
-| Services, secondary range | `10.42.1.0/24` |
-| Private control plane, reserved for GKE | `10.42.2.0/28` |
-| Pods, secondary range | `10.42.16.0/20` |
+Each `cidrsubnet(var.address_space, newbits, netnum)` starts from the same
+[address space](variables.tf). Add `newbits` to 16, then select block `netnum` counting from zero.
+
+| Allocation | newbits | netnum | Default CIDR |
+| --- | ---: | ---: | --- |
+| [Nodes, primary range](subnets.tf) | 8 | 0 | `10.42.0.0/24` |
+| [Services, secondary range](subnets.tf) | 8 | 1 | `10.42.1.0/24` |
+| [Private control plane](outputs.tf) | 12 | 32 | `10.42.2.0/28` |
+| [Pods, secondary range](subnets.tf) | 4 | 1 | `10.42.16.0/20` |
 
 ## Output and scope
 

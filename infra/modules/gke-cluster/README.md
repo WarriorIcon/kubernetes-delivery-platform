@@ -2,7 +2,7 @@
 
 The default creates a regional Autopilot cluster. Both modes use private
 nodes, a DNS-only control plane, the REGULAR release channel and the supplied
-VPC, secondary ranges and node identity. The [dev cluster root](../../live/dev/cluster/main.tf)
+VPC, secondary ranges and node identity. The [dev cluster root](../../live/dev/cluster/gke.tf)
 connects this module to the [network module](../network/README.md).
 
 ## Regional Autopilot

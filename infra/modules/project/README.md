@@ -1,7 +1,7 @@
 # Google Cloud project
 
 Create one standalone project, link billing and enable the APIs the caller selects.
-The [dev bootstrap](../../bootstrap/dev/main.tf) also provisions a state bucket and
+The [dev bootstrap](../../bootstrap/dev/project.tf) also provisions a state bucket and
 a budget outside this module.
 
 ## Usage

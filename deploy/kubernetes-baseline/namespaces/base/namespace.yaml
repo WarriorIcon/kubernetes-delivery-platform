@@ -1,0 +1,10 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  # The overlay sets the name on this Namespace and the scope on its resources.
+  name: workload
+  labels:
+    app.kubernetes.io/component: namespace
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted

@@ -1,4 +1,4 @@
-"""Verify the public release and prepare private manifests for manual kubectl commands."""
+"""Verify the public release and prepare the private Argo CD root Application."""
 
 from hashlib import sha256
 import http.client
@@ -26,7 +26,7 @@ DIGEST = r"sha256:[a-f0-9]{64}"
 NAME = re.compile(r"[a-z](?:[a-z0-9-]{0,51}[a-z0-9])?")
 IMAGE = re.compile(rf"([a-z0-9.-]+(?::[0-9]+)?/[a-z0-9._/-]+)@({DIGEST})")
 CHART = "deploy/charts/http-service"
-OVERLAYS = "deploy/platform/overlays"
+OVERLAYS = "deploy/kubernetes-baseline/network-policies/overlays"
 MANIFESTS = ("application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json")
 INDEXES = ("application/vnd.oci.image.index.v1+json", "application/vnd.docker.distribution.manifest.list.v2+json")
 
@@ -108,7 +108,7 @@ def _runtime(root):
 
 def app_dir(workload):
     if (not isinstance(workload, str) or not NAME.fullmatch(workload)
-            or workload in {"network-policy", "probe", "http-client", "kubernetes"}):
+            or workload in {"kdp-root", "network-policy", "probe", "http-client", "kubernetes"}):
         raise SystemExit("Use an application DNS label starting with a letter, up to 53 characters.")
     return f"deploy/applications/{workload}"
 
@@ -153,12 +153,13 @@ def sources(root, data):
     """Enumerate only release inputs, never arbitrary working-directory paths."""
     workload = data["workload"]
     directory = app_dir(workload)
-    paths = [f"{directory}/values.yaml"]
+    paths = [f"{directory}/values.yaml", "deploy/argocd/root/Chart.yaml",
+             "deploy/argocd/root/templates/applications.yaml"]
     if data["candidate"]:
         paths.append(f"{directory}/release-b.yaml")
     paths += [f"{CHART}/{f}" for f in ("Chart.yaml", "values.yaml", "values.schema.json",
               "templates/deployment.yaml", "templates/service.yaml", "templates/hpa.yaml")]
-    paths += ["deploy/platform/base/kustomization.yaml", "deploy/platform/base/client-to-http.yaml",
+    paths += ["deploy/kubernetes-baseline/network-policies/base/kustomization.yaml", "deploy/kubernetes-baseline/network-policies/base/client-to-http.yaml",
               f"{OVERLAYS}/{workload}/kustomization.yaml"]
     if data["postgres"]:
         paths += [f"{directory}/migrate.yaml", "deploy/database/postgres.yaml", "deploy/database/pg_hba.conf",
@@ -258,19 +259,67 @@ def check_update(root, lock, other):
         raise SystemExit("Expected only application values changes. Check the commit range and migration.") from None
 
 
-def revision_patch(root, lock, previous, target):
-    """Repin a running installation after a values-only update. Never apply a patch here."""
-    if target not in ("network", "workload"):
-        raise SystemExit("Specify network or workload.")
+def root_source(lock, phase):
+    """One parent controls both children. The network must converge before the workload."""
+    if phase not in ("network", "a", "b") or (phase == "b" and not lock["candidate"]):
+        raise SystemExit("The selected phase is unavailable in this release.")
+    source = Path(__file__).resolve().parents[1] / "deploy/argocd"
+    common = {"repoURL": lock["repo"], "targetRevision": lock["revision"]}
+    workload = lock["workload"]
+    network = yaml.safe_load(_read(source / "network-application.yaml"))
+    network["spec"]["source"] = {**common, "path": f"{OVERLAYS}/{workload}"}
+    children = {"network": network}
+    if phase != "network":
+        app = yaml.safe_load(_read(source / "application.yaml"))
+        app["metadata"].update(name=workload, labels={"app.kubernetes.io/managed-by": "kdp-bootstrap"})
+        app["spec"]["source"] = {**common, "path": CHART, "helm": {"valueFiles": value_files(workload, phase)}}
+        children["workload"] = app
+    return {**common, "path": "deploy/argocd/root", "helm": {"valuesObject": children}}
+
+
+def verify_sync(lock, phase, items):
+    """Verify desired and compared sources together in one Argo CD Application list."""
+    apps = {obj["metadata"]["name"]: obj for obj in items}
+    # Network checks run both before deploy and before promoting a healthy A.
+    phases = ("network", "a", "b") if phase == "current" else (phase,)
+    for selected in phases:
+        if selected == "b" and not lock["candidate"]:
+            continue
+        parent = root_source(lock, selected)
+        if apps.get("kdp-root", {}).get("spec", {}).get("source") == parent:
+            break
+    else:
+        raise SystemExit("The root Application does not select the expected release.")
+
+    expected = {"kdp-root": parent}
+    for child in parent["helm"]["valuesObject"].values():
+        expected[child["metadata"]["name"]] = child["spec"]["source"]
+    if apps.keys() != expected.keys() or len(items) != len(expected):
+        raise SystemExit("Check the Applications managed by kdp-root.")
+    for name, source in expected.items():
+        app = apps[name]
+        spec, status = app["spec"], app["status"]
+        sync = status["sync"]
+        compared = sync["comparedTo"]
+        # Whole-source equality includes the ordered values files and any overrides.
+        if (spec.get("sources") or compared.get("sources") or app.get("operation") is not None
+                or spec.get("source") != source or compared.get("source") != source
+                or sync.get("revision") != lock["revision"] or sync.get("status") != "Synced"
+                or (name != "kdp-root" and status.get("health", {}).get("status") != "Healthy")):
+            raise SystemExit(f"Check {name}. Expected the reconciled {selected} release with no active sync.")
+    return selected
+
+
+def revision_patch(root, lock, previous):
+    """Move the parent and both child Git sources together after a values-only review."""
     check_update(root, lock, previous)
-    name = "network-application.yaml" if target == "network" else "application.yaml"
-    app = yaml.safe_load(_read(_runtime(root) / "argo-install" / name))
-    expected = {**app["spec"]["source"], "targetRevision": previous}
-    return guarded_patch(app, expected, "/spec/source/targetRevision", lock["revision"])
+    parent = yaml.safe_load(_read(_runtime(root) / "argo-install/root.yaml"))
+    expected = root_source({**lock, "revision": previous}, "a")
+    return guarded_patch(parent, expected, "/spec/source", root_source(lock, "a"))
 
 
 def stage_argo(root, lock, *, check=False):
-    """Verify upstream CRDs and prepare both projects from the same release lock."""
+    """Verify upstream CRDs and prepare the restricted projects from the same release lock."""
     source = root.parent / "deploy/argocd"
     cache = _runtime(root) / "argo-install"
     if cache.is_symlink():
@@ -287,39 +336,32 @@ def stage_argo(root, lock, *, check=False):
             raise SystemExit(f"Argo CD checksum failed for {name}.")
         files[path.name] = body
 
-    project = yaml.safe_load(_read(source / "project.yaml"))
-    project["spec"]["sourceRepos"] = [lock["repo"]]
-    workload = lock["workload"]
-    app = yaml.safe_load(_read(source / "application.yaml"))
-    owner = "kdp-bootstrap"
-    app["metadata"].update(name=workload, labels={"app.kubernetes.io/managed-by": owner})
-    spec = app["spec"]
-    git = spec["source"]
-    git.update(repoURL=lock["repo"], targetRevision=lock["revision"])
-    git["helm"] = {"valueFiles": value_files(workload, "a")}
-
-    # Keep network access independent of workload promotion.
-    network = yaml.safe_load(_read(source / "network-application.yaml"))
-    policy = network["spec"]["source"]
-    policy.update(repoURL=lock["repo"], targetRevision=lock["revision"], path=f"{OVERLAYS}/{workload}")
-    network_project = yaml.safe_load(_read(source / "network-project.yaml"))
-    network_project["spec"]["sourceRepos"] = [lock["repo"]]
+    initial = root_source(lock, "network")
+    parent = yaml.safe_load(_read(source / "root-application.yaml"))
+    parent["spec"]["source"] = initial
+    children = root_source(lock, "a")["helm"]["valuesObject"]
+    app, network = children["workload"], children["network"]
     cluster = yaml.safe_load(_read(source / "cluster.yaml"))
+    objects = {"cluster.yaml": cluster, "root.yaml": parent,
+               "application.yaml": app, "network-application.yaml": network}
+    for name in ("root-project.yaml", "network-project.yaml", "project.yaml"):
+        obj = yaml.safe_load(_read(source / name))
+        obj["spec"]["sourceRepos"] = [lock["repo"]]
+        objects[name] = obj
     if lock["postgres"]:
-        network_project["spec"]["destinations"].append({**spec["destination"], "namespace": "data-dev"})
-        cluster["stringData"]["namespaces"] = "app-dev,data-dev"
+        objects["network-project.yaml"]["spec"]["destinations"].append(
+            {**app["spec"]["destination"], "namespace": "data-dev"}
+        )
+        cluster["stringData"]["namespaces"] += ",data-dev"
 
-    for name, obj in (("project.yaml", project), ("application.yaml", app), ("cluster.yaml", cluster),
-                      ("network-project.yaml", network_project), ("network-application.yaml", network)):
+    # Replace the parent only after the API verifies its owner and complete previous source.
+    phases = [("deploy.yaml", "network", "a")]
+    if lock["candidate"]:
+        phases += [("promote.yaml", "a", "b"), ("rollback.yaml", "b", "a")]
+    for name, before, after in phases:
+        objects[name] = guarded_patch(parent, root_source(lock, before), "/spec/source", root_source(lock, after))
+    for name, obj in objects.items():
         files[name] = yaml.safe_dump(obj, sort_keys=False).encode()
-
-    # kubectl sends the tests and a single release change in one atomic JSON Patch.
-    for name, before, after in (("promote.yaml", "a", "b"), ("rollback.yaml", "b", "a")):
-        if not lock["candidate"]:
-            break
-        expected = {**git, "helm": {"valueFiles": value_files(workload, before)}}
-        changes = guarded_patch(app, expected, "/spec/source/helm/valueFiles", value_files(workload, after))
-        files[name] = yaml.safe_dump(changes, sort_keys=False).encode()
     files["SHA256SUMS"] = "".join(f"{sha256(body).hexdigest()}  {name}\n" for name, body in files.items()).encode()
 
     # A rerun may complete interrupted preparation, but never overwrite an operator's changes.
@@ -338,16 +380,17 @@ def stage_argo(root, lock, *, check=False):
         else:
             with path.open("xb") as stream:
                 stream.write(body)
-    print("Review the cluster, both projects, policy and workload Applications, and release patches in", cache)
+    print("Review the cluster, projects, parent and child Applications, and release patches in", cache)
 
 
 if __name__ == "__main__":
     os.umask(0o077)
     root = Path(__file__).resolve().parents[1] / "infra"
-    repin = len(sys.argv) == 4 and sys.argv[1] == "--repin"
+    repin = len(sys.argv) == 3 and sys.argv[1] == "--repin"
     preflight = len(sys.argv) == 3 and sys.argv[1] == "--check-update"
-    if not repin and not preflight and sys.argv[1:] not in ([], ["--check"]):
-        sys.exit("Usage: release.py [--check | --check-update NEW_SHA | --repin OLD_SHA network|workload]")
+    sync = len(sys.argv) == 3 and sys.argv[1] == "--verify-sync" and sys.argv[2] in ("current", "a", "b")
+    if not repin and not preflight and not sync and sys.argv[1:] not in ([], ["--check"]):
+        sys.exit("Usage: release.py [--check | --verify-sync current|a|b | --check-update NEW_SHA | --repin OLD_SHA]")
     check = bool(sys.argv[1:])
     changed = subprocess.run(
         ["git", "status", "--porcelain", "--untracked-files=all", "--", "infra", "deploy"],
@@ -363,11 +406,17 @@ if __name__ == "__main__":
     except (OSError, ValueError, KeyError, yaml.YAMLError, http.client.HTTPException):
         raise SystemExit("Check the private Argo CD inputs and access to the upstream release.") from None
     workload = lock["workload"]
-    if preflight:
+    if sync:
+        try:
+            selected = verify_sync(lock, sys.argv[2], json.load(sys.stdin)["items"])
+        except (KeyError, ValueError, TypeError, AttributeError):
+            sys.exit("Missing or incomplete Argo CD Application status.")
+        print(f"Verified kdp-root and its children at {lock['revision']} (release {selected}).")
+    elif preflight:
         check_update(root, lock, sys.argv[2])
         print("Verified values-only change for", workload, sys.argv[2])
     elif repin:
-        print(json.dumps(revision_patch(root, lock, sys.argv[2], sys.argv[3])))
+        print(json.dumps(revision_patch(root, lock, sys.argv[2])))
     elif check:
         print(workload, "postgres" if lock["postgres"] else "stateless")
     else:

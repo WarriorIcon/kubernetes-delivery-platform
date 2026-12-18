@@ -1,7 +1,7 @@
 # Authenticated Cloud Run service
 
 Deploy a stateless HTTP container with a dedicated runtime service account.
-The [dev Cloud Run root](../../live/dev/cloud-run/main.tf) uses two versions of
+The [dev Cloud Run root](../../live/dev/cloud-run/cloud_run.tf) uses two versions of
 Google's hello-app to demonstrate staged rollout and rollback independently of GKE.
 
 ## Usage

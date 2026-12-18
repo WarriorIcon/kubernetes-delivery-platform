@@ -1,0 +1,20 @@
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: fleet-http
+  namespace: argocd
+spec:
+  sourceRepos:
+    - https://github.com/WarriorIcon/kubernetes-delivery-platform.git
+  # Replace these non-routable examples with exact, reviewed registration URLs.
+  destinations:
+    - server: https://dev-a.example.invalid
+      namespace: app-dev
+    - server: https://dev-b.example.invalid
+      namespace: app-dev
+  clusterResourceBlacklist:
+    - {group: "*", kind: "*"}
+  namespaceResourceWhitelist:
+    - {group: apps, kind: Deployment}
+    - {group: "", kind: Service}
+    - {group: autoscaling, kind: HorizontalPodAutoscaler}

@@ -1,300 +1,111 @@
-# Deploy on Google Cloud
+# Run the platform on Google Cloud
 
-| Starting point | Start here |
+Use a dedicated dev project and **one operator at a time**. Run Make from the repository root in Bash. Your first deployment creates a project. Later builds reuse its private state bucket, APIs and IAM.
+
+| Starting point | Next step |
 | --- | --- |
-| Exploring the repository | [Preview locally](../README.md#quick-start). No account, storage bucket or deployment required. |
-| New project | Complete [bootstrap](#new-project) once, then choose GKE or Cloud Run. |
-| Existing project | [Resume from GCS](#resume-and-update). Keep the original project and bucket. |
+| Explore without spending | [Preview locally](../README.md#quick-start) or run `make preview-bootstrap` for a provider-mocked Terraform plan. |
+| First deployment | [Bootstrap once](#new-project), then [choose a target](#choose-a-target). |
+| Same project, same checkout | [Check the existing environment](#resume-and-update). Skip bootstrap. |
+| Finished or stopping early | [Remove dev compute](#retire-dev-compute). |
 
-Run one block at a time from the repository root in Bash on a reviewed commit. Use a private, unsynced Linux checkout. Stop on errors or a target mismatch. **Check costs and review each plan. Applying a saved plan starts immediately.** Never publish inputs, plans, state or credentials.
+## Before you start
 
-<details>
-<summary>Check permissions, quota and cost before creating resources</summary>
+Use a private Linux or WSL checkout of a reviewed, published GitHub commit. Install Bash, GNU Make, Git, Python 3.10+ with PyYAML, Terraform 1.11–1.x and the Google Cloud CLI. GKE also requires Helm 4, kubectl 1.36 and the [GKE auth plugin](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/cluster-access-for-kubectl). Install OpenSSL for the PostgreSQL example.
 
-- You need permission to create a standalone project, link billing, create and read budgets, and manage APIs, IAM and storage. Check project quota, billing currency and inherited grants. An organization may require a different parent.
-- GKE needs network and cluster permissions, `iam.serviceAccounts.actAs` on the node identity and `container.clusters.connect` for [DNS access](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/latest/network-isolation). Direct IP access is disabled.
-- Default [Autopilot](../infra/live/dev/cluster/) runs in `us-central1`. Check regional quota, [GKE charges](https://cloud.google.com/kubernetes-engine/pricing), address, NAT and logging costs. The PostgreSQL path adds a 10 GiB disk. Optional Standard uses two `e2-standard-2` workers and needs room for a third during upgrades.
-- The GKE VPC uses `10.42.0.0/16`. Check for overlap. [GKE manages cluster firewall rules](https://docs.cloud.google.com/kubernetes-engine/docs/concepts/firewall-rules). The starter relies on the implied egress allow. Cloud NAT gives private nodes outbound internet access. Pod policies restrict ingress only. Review organizational firewall rules and egress requirements separately. The Cloud Run example has no VPC attachment.
-
-</details>
-
-## Local profile
-
-Use one Linux checkout per environment. `source scripts/session.sh` selects a private directory outside Git for gcloud, ADC, kubeconfig and release files. Run `echo "$dev"` to see the path. A new clone or move can change the path. Separate directories prevent accidental reuse on one workstation. Use separate OS identities or machines for clients that require isolation.
-
-If you already have a project and this profile has no credentials, run `source scripts/session.sh && env -u GOOGLE_APPLICATION_CREDENTIALS gcloud auth login --no-launch-browser --update-adc` with the intended account. Older checkouts used `~/.local/share/kdp/dev`. Keep that directory private and intact until verified recovery. Never copy credentials from an unrelated project.
-
-## Resume and update
-
-<details>
-<summary>Same checkout · Verify the existing project and six state addresses</summary>
-
-In the original checkout, skip new project setup. [Session setup](../scripts/session.sh) selects the private gcloud profile and kubeconfig, restricts new file permissions and sets the Terraform directory shortcuts. [Preflight](../scripts/dev.py) checks tracked source, ignored inputs and CLI/ADC identity.
-
-```bash
-source scripts/session.sh &&
-  test -f "$boot/backend.gcs.tf" &&
-  test -s "$boot/.terraform/terraform.tfstate" &&
-  python3 -m scripts.dev preflight &&
-  test "$(terraform -chdir="$boot" workspace show)" = default &&
-  terraform -chdir="$boot" output &&
-  terraform -chdir="$boot" state list
-```
-
-Require successful commands and verify the original project, bucket and six state addresses (project, three APIs, budget and bucket). Stop if anything is missing. If bootstrap still outputs `gke`, follow the [upgrade notes](../infra/live/dev/cluster/README.md#upgrade-from-bootstrap-settings) first. Expect no resource changes. Continue to [choose a target](#choose-a-target).
-
-</details>
-
-<details>
-<summary>Existing project in a fresh checkout</summary>
-
-Use the original reviewed deployment commit. Restore the ignored `infra/bootstrap/dev/terraform.tfvars` and [sign in to this checkout’s profile](#local-profile). Obtain the original bucket name independently. Verify bucket ownership and that the exact state object exists before initializing.
-
-```bash
-source scripts/session.sh &&
-  test ! -e "$boot/backend.gcs.tf" &&
-  test ! -e "$boot/.terraform" &&
-  test ! -e "$boot/terraform.tfstate" &&
-  test ! -e "$boot/terraform.tfstate.backup" &&
-  python3 -m scripts.dev preflight &&
-  read -r -p 'Existing state bucket name: ' bucket &&
-  [[ $bucket =~ ^tfstate-dev-[a-f0-9]{24}$ ]] &&
-  gcloud storage buckets describe "gs://$bucket" &&
-  gcloud storage objects describe "gs://$bucket/dev/bootstrap/default.tfstate" --format='value(name)'
-```
-
-Only after those checks, connect this empty checkout to the existing backend. Reject any migration prompt. If setup was interrupted or local state exists, preserve all copies and reconcile the inventory before retrying.
-
-```bash
-python3 -m scripts.dev preflight &&
-  test ! -e "$boot/backend.gcs.tf" &&
-  cp "$boot/backend.tf.example" "$boot/backend.gcs.tf" &&
-  terraform -chdir="$boot" init -input=false -lockfile=readonly -backend-config="bucket=${bucket:?}"
-```
-
-Repeat the resume check and verify a clean bootstrap plan. Compare each state inventory with live resources before proceeding. Verify each existing layer’s GCS state object before reconnecting.
-
-- **GKE** — Restore any cluster overrides in `infra/live/dev/cluster/terraform.tfvars`. From the original commit, restore the verified `release.json` and `argo-install/` under `$dev`, or rerun the [original release preparation](#choose-a-target) with the same workload, repository and digest. Compare the lock and both live Application sources. Preserve the original database identity for an active database. Run `python3 -m scripts.dev init foundation` and `python3 -m scripts.dev init cluster`, then [reconnect platform](#4-apply-the-kubernetes-baseline). Check the provider target carefully. Never reinstall Argo CD or rebootstrap a running database.
-- **Cloud Run** — Restore original overrides in `infra/live/dev/cloud-run/terraform.tfvars`. Run `python3 -m scripts.dev init cloud-run`, confirm the project, service, region, revision names and traffic, and resume from the last applied phase. Never replay an old saved plan.
-
-</details>
+- Confirm access to create projects, link billing, set budgets and manage service APIs, IAM and storage. For GKE, check regional quota, network permissions, `iam.serviceAccounts.actAs` on the node identity and `container.clusters.connect` for DNS access.
+- Review [GKE pricing](https://cloud.google.com/kubernetes-engine/pricing) and choose a stop time. Workload resources, storage, Cloud NAT, IP addresses and logging can incur charges. **Budgets alert you. They do not cap spending.**
+- Keep plans, inputs, logs and credentials private. [Session setup](../scripts/session.sh) selects a checkout-specific gcloud profile, ADC and kubeconfig outside Git. To locate it, run `source scripts/session.sh && echo "$dev"`.
 
 ## New project
 
-Terraform creates the bucket for you. The [GCS backend](https://developer.hashicorp.com/terraform/language/backend/gcs) requires an existing bucket, so the first apply saves its state locally. [Migrate it once](https://docs.cloud.google.com/docs/terraform/resource-management/store-state). All later layers start directly in GCS.
-
-<details>
-<summary>1 · Sign in, review six creates and apply bootstrap</summary>
-
-Install Terraform 1.11–1.x, Python 3.10+, Git and Google Cloud CLI. Start in a fresh checkout. If inputs already exist, stop and check whether this is an existing project. Confirm the `*.tfvars` ignore rule before editing.
+Copy the template once. Edit the ignored copy only after Git confirms the ignore rule.
 
 ```bash
-source scripts/session.sh &&
-  test ! -e "$boot/terraform.tfvars" &&
+umask 077
+boot=infra/bootstrap/dev
+test ! -e "$boot/terraform.tfvars" &&
   cp "$boot/terraform.tfvars.example" "$boot/terraform.tfvars" &&
   git check-ignore -v "$boot/terraform.tfvars"
 ```
 
-Sign in to the dedicated profile and create Application Default Credentials (ADC). Keep account details private.
+In `infra/bootstrap/dev/terraform.tfvars`, replace both sample IDs. Choose a [globally unique project ID](https://docs.cloud.google.com/resource-manager/docs/creating-managing-projects), the billing account's currency and a monthly alert threshold. Keep GKE placement in the [cluster root](../infra/live/dev/cluster/README.md#choose-gke-placement).
 
 ```bash
-if [[ ! -e "${GOOGLE_APPLICATION_CREDENTIALS:?}" ]]; then
-  env -u GOOGLE_APPLICATION_CREDENTIALS gcloud auth login --no-launch-browser --update-adc
-fi && python3 -m scripts.dev preflight && gcloud billing accounts list --filter='open=true'
+make dev-bootstrap
 ```
 
-Edit only `infra/bootstrap/dev/terraform.tfvars`. Replace both sample IDs, match billing currency and choose a monthly alert. The [project ID](https://docs.cloud.google.com/resource-manager/docs/creating-managing-projects) must be globally unique. Budget alerts do not cap charges.
+[Bootstrap](../scripts/bootstrap.sh) opens the dedicated sign-in flow if necessary. Review exactly six creates — the project, three API registrations, a budget and a versioned bucket. Approve the saved plan only for the intended billing account. Terraform needs the bucket before it can use the [GCS backend](https://developer.hashicorp.com/terraform/language/backend/gcs).
 
-```bash
-python3 -m scripts.dev preflight &&
-  terraform -chdir="$boot" init -input=false -lockfile=readonly &&
-  terraform -chdir="$boot" validate &&
-  test "$(terraform -chdir="$boot" workspace show)" = default &&
-  terraform -chdir="$boot" plan -input=false -out=bootstrap.tfplan
-```
-
-Expect only the project, three API registrations, state bucket and budget. Verify the project, billing link and budget before applying. Re-plan after a delay or change.
-
-```bash
-python3 -m scripts.dev preflight && terraform -chdir="$boot" apply bootstrap.tfplan
-```
-
-</details>
-
-<details>
-<summary>2 · Move state to the new bucket and verify it</summary>
-
-Confirm billing, budget recipients, [default service account grants](https://docs.cloud.google.com/compute/docs/access/service-accounts#default_service_account) and bucket ownership. Record the six addresses. Stop if the bucket contains objects.
-
-```bash
-python3 -m scripts.dev preflight &&
-  project=$(terraform -chdir="$boot" output -raw project_id) &&
-  bucket=$(terraform -chdir="$boot" output -raw state_bucket) &&
-  gcloud config set project "${project:?}" &&
-  gcloud projects describe "$project" &&
-  gcloud billing projects describe "$project" &&
-  terraform -chdir="$boot" state list &&
-  gcloud storage buckets describe "gs://${bucket:?}" &&
-  gcloud storage ls "gs://$bucket/"
-```
-
-Back up `infra/bootstrap/dev/terraform.tfstate` privately outside Git. The copy activates the [backend](../infra/bootstrap/dev/backend.tf.example). Terraform asks whether to copy the state. Confirm only for the verified empty bucket.
-
-```bash
-python3 -m scripts.dev preflight &&
-  test ! -e "$boot/backend.gcs.tf" &&
-  cp "$boot/backend.tf.example" "$boot/backend.gcs.tf" &&
-  terraform -chdir="$boot" init -migrate-state -lockfile=readonly -backend-config="bucket=${bucket:?}" &&
-  gcloud storage objects describe "gs://$bucket/dev/bootstrap/default.tfstate" --format='value(name)' &&
-  terraform -chdir="$boot" state list &&
-  python3 -m scripts.dev preflight &&
-  terraform -chdir="$boot" plan -input=false -detailed-exitcode
-```
-
-Require the same six addresses and **No changes** (exit 0). Preserve the private backup. For [ADC quota errors](https://docs.cloud.google.com/docs/authentication/troubleshoot-adc) use only an authorized project with `serviceusage.services.use`.
-
-</details>
+The command backs up the initial state privately, checks the new bucket and asks Terraform to [copy state into GCS](https://docs.cloud.google.com/docs/terraform/resource-management/store-state). Confirm migration only to the verified empty bucket. Expect six state addresses and a final **No changes** plan. Check budget recipients and [default account grants](https://docs.cloud.google.com/compute/docs/access/service-accounts#default_service_account).
 
 ## Choose a target
 
-- **[Cloud Run](cloud-run.md)** — Follow the independent service runbook. Skip all GKE steps.
-- **GKE** — Use Bash, Git, GNU Make, Python 3.10+, PyYAML, OpenSSL, Terraform 1.11–1.x, Helm 4, Google Cloud CLI, the [GKE auth plugin](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/cluster-access-for-kubectl) and kubectl 1.36. Check `gke-gcloud-auth-plugin --version`.
+**GKE** · Choose one command. The default regional Autopilot cluster uses private nodes in `us-central1`. Check the dedicated `10.42.0.0/16` address space for overlap. [Standard mode](../infra/live/dev/cluster/README.md#choose-gke-placement) is available for explicit node pool control.
 
-For GKE, choose **one** release on a reviewed, published commit before creating compute. Keep HEAD fixed except during a [reviewed version change](delivery.md#deploy-another-version).
+| Workload | Command |
+| --- | --- |
+| Stateless HTTP starter | `make dev-up` |
+| Go API with disposable PostgreSQL and a 10 GiB disk | `make dev-up WORKLOAD=url-shortener` |
+| [Your own service](delivery.md#bring-your-own-service) from a published fork | `make dev-up WORKLOAD=orders GITOPS_REPO=https://github.com/OWNER/REPO.git` |
 
-| Workload | Prepare once | Verified before provisioning |
+**Cloud Run** · [Deploy an authenticated service and split traffic across revisions](cloud-run.md). This path skips the GKE foundation, cluster and Argo CD.
+
+### What dev-up does
+
+The [workflow](../scripts/dev.sh) checks the selected commit before provisioning. Read each plan before approving it. Stop on any unexpected target, deletion or replacement. Allow several minutes for GKE and Argo CD to become ready.
+
+| Stage | What changes | Expected on a fresh build |
 | --- | --- | --- |
-| [HTTP starter](delivery.md#http-service) | `make release-ready` | Helm values, ingress overlay, Argo CD chart and CRDs. Verify custom registry pulls separately. |
-| [Go API and PostgreSQL](delivery.md#go-url-shortener) | `make release-ready WORKLOAD=url-shortener` | The same checks plus the GHCR manifest, migration and database inputs. |
+| [Release](../scripts/release.py) | Check public Git sources and prepare pinned Applications in the private profile. | No cluster changes. |
+| [Foundation](../infra/live/dev/foundation/) | Enable APIs, create a node service account and grant its role. | 10 creates. Retained on subsequent builds. |
+| [Cluster](../infra/live/dev/cluster/gke.tf) | Create a VPC, subnet, router, NAT and GKE. | 5 creates for Autopilot, 6 for Standard. |
+| [Namespace controls](../deploy/kubernetes-baseline/namespaces/) | Connect via the verified DNS endpoint and apply Kustomize manifests. | Restricted accounts, quotas and default-deny ingress. |
+| [Argo CD](../scripts/install-argo.sh) | Install the pinned Helm chart and register `kdp-root`. | The network child syncs first. |
+| [Workload](delivery.md#deploy-a) | Check policy, initialize PostgreSQL if selected and enable the workload child. | Migration requires separate approval. At least two available API replicas. |
 
-The release lock binds the checkout to the selected workload. [Using a fork or changing release](delivery.md#release-inputs) requires a fresh review.
-
-## 3. GKE foundation and cluster
-
-Complete foundation before the cluster. **The cluster apply starts compute and network charges.** Set a teardown time.
-
-Each `python3 -m scripts.dev init` checks the identity and backend, runs Terraform initialization and passes upstream outputs through ignored `upstream.auto.tfvars.json`. Each layer has a separate plan and approval.
+Continue with `make dev-status` and [inspect the Argo CD tree](delivery.md#watch-in-the-dashboard).
 
 <details>
-<summary>Foundation · Enable APIs and create the worker identity</summary>
+<summary>Inspect individual Terraform plans</summary>
 
-Expect eight API registrations including Cloud DNS, one worker identity and a `roles/container.defaultNodeServiceAccount` grant.
+Run `make dev-plan LAYER=foundation` followed by `make dev-apply LAYER=foundation` after review. For the cluster, use `make dev-plan` and `make dev-apply`. The default layer is `cluster`. Each apply displays the saved plan, asks for confirmation and verifies the target. These commands operate on one root only. Use the full workflow for a fresh environment.
 
-```bash
-python3 -m scripts.dev init foundation &&
-  terraform -chdir="$foundation" plan -input=false -out=foundation.tfplan
-```
-
-After review, apply and allow IAM to propagate.
-
-```bash
-python3 -m scripts.dev preflight foundation && terraform -chdir="$foundation" apply foundation.tfplan
-```
+The [guard](../scripts/dev.py) selects the bucket from bootstrap and verifies the backend, workspace, identity and saved variables. Each [backend](../infra/live/dev/cluster/backend.tf) selects its own state prefix. Ignored `upstream.auto.tfvars.json` files pass only the required outputs from earlier roots. Terraform owns Google Cloud resources. Kubernetes objects live under [deploy](../deploy/).
 
 </details>
-
-<details>
-<summary>Cluster · Provision the network and private workers</summary>
-
-Confirm [mode and location](../infra/live/dev/cluster/README.md#choose-gke-placement) before planning. Keep both fixed through teardown.
-
-```bash
-python3 -m scripts.dev init cluster &&
-  terraform -chdir="$cluster" plan -input=false -out=cluster.tfplan
-```
-
-For a new Autopilot deployment expect five creates (VPC, subnet, router, NAT and regional cluster). Check `enable_autopilot = true`, the dedicated identity, private nodes and DNS endpoint. Standard adds a sixth resource for the worker pool. Stop on unexpected changes or replacements. The disposable cluster disables deletion protection.
-
-```bash
-python3 -m scripts.dev preflight cluster --plan cluster.tfplan && terraform -chdir="$cluster" apply cluster.tfplan
-```
-
-</details>
-
-## 4. Apply the Kubernetes baseline
-
-<details>
-<summary>Connect to GKE and apply namespace policies</summary>
-
-Use the actual location output, whether a region or a zone. Verify the DNS endpoint and context. An empty Autopilot cluster can have no workload nodes yet. Standard should show its configured pool.
-
-```bash
-python3 -m scripts.dev preflight cluster &&
-  project=$(terraform -chdir="$boot" output -raw project_id) &&
-  location=$(terraform -chdir="$cluster" output -raw location) &&
-  gcloud container clusters get-credentials kdp-dev --dns-endpoint --project "${project:?}" --location "${location:?}" &&
-  python3 -m scripts.dev init platform &&
-  kubectl --kubeconfig="$dev/kubeconfig" --context="gke_${project}_${location}_kdp-dev" get nodes &&
-  terraform -chdir="$platform" plan -input=false -out=platform.tfplan
-```
-
-Check `enable_database_namespace` against the release. Expect **3 managed resources** for `app-dev`, or **6 total** with `data-dev`. Terraform creates restricted namespaces, adopts each default service account and creates a tokenless runtime account per namespace. The operator installs [default-deny ingress, quotas and inspection permissions](../deploy/platform/namespaces/) with `make argo-install` before starting a workload. Leave the namespaces empty until then.
-
-This layout targets a fresh installation. If an existing plan would remove namespaces, quotas, roles or policies, stop. Keep the original revision for teardown or arrange a reviewed ownership transfer.
-
-```bash
-python3 -m scripts.dev preflight platform --plan platform.tfplan &&
-  terraform -chdir="$platform" apply platform.tfplan
-```
-
-</details>
-
-**Next** · [Install Argo CD and deploy](delivery.md#install-argo-cd). Return here to retire compute.
 
 ## Retire dev compute
 
-[Retire the workload](delivery.md#retire-the-workload) first. Namespace deletion can destroy data. Inspect volumes and external services because [disks can outlive GKE](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/deleting-a-cluster). Keep the cluster reachable until platform state is empty.
+Use the same checkout and published revision. Keep the release lock, login and cluster credentials in place. Stop port-forwards with Ctrl+C. If you ran the optional test client, use the original terminal with its [exported client IDs](delivery.md#go-url-shortener). Remove any optional recommendation-only VPA first.
+
+```bash
+make dev-down
+```
+
+**This permanently deletes the disposable database and disk.** The project ID prompt confirms the target for workload deletion. The project itself stays in place.
+
+1. Verify the target and namespace identities. Inspect the full namespace inventory before removing any workload. The command removes the recorded test client if present.
+2. Confirm workload retirement. [Retirement](../scripts/retire.py) detaches the parent before its children, removes the workloads and policy exceptions, then releases the PostgreSQL claim and disk.
+3. Verify storage is gone and remove the owned namespaces. Unexpected objects stop cleanup for inspection.
+4. Review the Terraform destroy plan. Expect the cluster and four network resources, plus the worker pool for Standard. Approve only that inventory.
+
+Require empty cluster state. Run `make dev-status` to inspect remaining cloud resources. [Disks can outlive GKE](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/deleting-a-cluster). Check for unexpected disks, addresses, forwarding rules and routers, then review billing after reporting catches up. The project, budget, foundation and GCS state remain. [Cloud Run cleanup](cloud-run.md#retire-cloud-run) is independent.
+
+## Resume and update
+
+After successful retirement, the workflow archives the previous release privately. Use `make dev-up` again from a reviewed, published revision. If a cluster is active, inspect `make dev-status` and [the current release](delivery.md#inspect-an-existing-deployment) before changing anything.
 
 <details>
-<summary>Review and retire the Kubernetes baseline, then the cluster</summary>
+<summary>Recover an interrupted operation</summary>
 
-```bash
-python3 -m scripts.dev preflight platform &&
-  terraform -chdir="$platform" plan -destroy -input=false -out=retire.tfplan
-```
-
-Expect only the selected namespaces and their baseline. Recheck the target and workload inventory before applying.
-
-```bash
-python3 -m scripts.dev preflight platform --plan retire.tfplan &&
-  terraform -chdir="$platform" apply retire.tfplan && terraform -chdir="$platform" state list
-```
-
-Verify empty platform state. If platform setup never began, confirm the missing prefix in GCS and check live inventory first.
-
-```bash
-python3 -m scripts.dev preflight cluster &&
-  terraform -chdir="$cluster" plan -destroy -input=false -out=retire.tfplan
-```
-
-Review the cluster, workers and networking before applying.
-
-```bash
-python3 -m scripts.dev preflight cluster --plan retire.tfplan &&
-  terraform -chdir="$cluster" apply retire.tfplan && terraform -chdir="$cluster" state list
-```
-
-Verify empty state. Check GKE, VMs, disks, addresses, forwarding rules, NAT and billing. The project, budget, foundation and bucket remain. [Retire Cloud Run separately](cloud-run.md#retire-cloud-run). Back up state outside the project before removing protections.
-
-</details>
-
-<details>
-<summary>Rebuild a retired cluster</summary>
-
-Do not replace a live cluster to change modes. Retire workloads, verify empty remote platform state, retire the old cluster and verify empty cluster state. Take exclusive access. Only then change mode or location and provision the replacement. Preserve the project, bucket, old location and original kubeconfig path.
-
-If the workload or commit changes, archive the retired release in the same private profile **after verifying both live inventory and state are empty**. Confirm that the old database and disk are gone and follow the [database identity cleanup](delivery.md#retire-the-workload) if applicable. Keep the gcloud profile, kubeconfig and Terraform inputs intact.
-
-```bash
-source scripts/session.sh &&
-  retired=$(mktemp -d "$dev/retired.XXXXXXXX") &&
-  mv "$dev/release.json" "$argo" "$retired/"
-```
-
-Switch to the reviewed published commit and [prepare the replacement release](#choose-a-target) before creating compute. For the identical commit and workload, keep the verified files and recheck with `python3 scripts/release.py --check`.
-
-Fetch new credentials as in step 4, stopping before `init platform`. If the endpoint or database namespace selection changed after retirement, use `python3 -m scripts.dev refresh-platform`. To switch locations or migrate an old `zone` field, explicitly confirm the previous location, for example `python3 -m scripts.dev refresh-platform --previous-location us-central1-a`. This verifies the new GKE target, unchanged project and kubeconfig path, and existing empty remote platform state before updating local inputs. It refuses missing, unreadable or nonempty state.
-
-Run `python3 -m scripts.dev init platform` and review a fresh platform plan. Do not reuse saved plans from the old cluster.
+- **Sign-in expired** · Run `source scripts/session.sh && env -u GOOGLE_APPLICATION_CREDENTIALS gcloud auth login --no-launch-browser --update-adc` with the original account. Verify that both credential types belong to that account.
+- **Cancelled at the first project approval** · Only if apply never started, review the saved plan with `source scripts/session.sh && terraform -chdir="$boot" show bootstrap.tfplan`. Confirm no project was created and no state or backend exists. Preserve the cancelled plan privately with `archive=$(mktemp -d "$dev/cancelled.XXXXXXXX") && mv -- "$boot/bootstrap.tfplan" "$archive/"`. Retry `make dev-bootstrap` for a fresh plan. If apply might have started, follow the interrupted bootstrap procedure.
+- **Bootstrap interrupted** · Preserve all local and remote state. Use `source scripts/session.sh` and `terraform -chdir="$boot" state list` after verifying the active backend. Compare with live inventory. If the bucket exists, inspect its versioned objects before any migration. Never overwrite remote state or reuse a partially applied plan.
+- **Foundation failed** · Inspect its state and run a fresh `make dev-plan LAYER=foundation`. Review the remaining actions before applying. A transient API registration failure can leave earlier resources in state.
+- **Cluster created, Argo CD incomplete** · Verify the endpoint and [inspect install progress](delivery.md#install-argo-cd). Resume only missing stages. Never adopt existing namespaces, rerun a migration blindly or force a release lock.
+- **Teardown stopped** · Read the first failed check. Resolve remaining resources or missing permissions before retrying. If only the cluster remains, confirm the Applications, namespaces and persistent volumes are absent. Preserve every state object until verified recovery.
+- **GKE already deleted** · If a destroy stopped after cluster removal, retry `make dev-down` with the original checkout and release lock. It requires complete, empty cluster and disk inventories before skipping Kubernetes. The only permitted deletes are the dev subnet, NAT, router and VPC in the checked project. Review the fresh plan. Empty cluster state and an absent VPC allow release archival. Stop on partial inventory or unexpected resources.
+- **Earlier version managed namespaces with Terraform** · Finish cleanup on the original revision. The new version checks that `dev/platform` state is absent or empty and refuses to adopt legacy namespaces.
 
 </details>

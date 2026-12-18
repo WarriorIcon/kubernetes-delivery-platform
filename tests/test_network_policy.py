@@ -9,7 +9,7 @@ import yaml
 
 
 DEPLOY = Path(__file__).resolve().parents[1] / "deploy"
-OVERLAYS = DEPLOY / "platform/overlays"
+OVERLAYS = DEPLOY / "kubernetes-baseline/network-policies/overlays"
 APPLICATIONS = sorted(path.parent for path in (DEPLOY / "applications").glob("*/values.yaml"))
 APP = "app.kubernetes.io/name"
 API, DB = "app-dev", "data-dev"

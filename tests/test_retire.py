@@ -14,6 +14,7 @@ from scripts.cluster_client import Client
 PROJECT = "example-delivery-dev"
 APPLICATION = r.ARGO + "/orders"
 POLICY_APP = r.ARGO + "/network-policy"
+ROOT_APP = r.ARGO + "/kdp-root"
 LOCK = {"repo": "https://github.com/example/platform.git", "revision": "a" * 40}
 HTTP = {**LOCK, "workload": "http-service", "postgres": False, "candidate": "digest"}
 LOCK.update(workload="orders", postgres=True, candidate="digest")
@@ -28,12 +29,9 @@ class TargetTests(unittest.TestCase):
 
     @patch("scripts.cluster_client.subprocess.run")
     def test_only_pinned_kubeconfig_context_and_server(self, run):
-        path = self.root / "live/dev/platform"
-        path.mkdir(parents=True)
         cfg = {"kubeconfig_path": "/private/kubeconfig", "project_id": "example-dev",
                "location": "us-central1", "cluster_server": "https://example.gke.goog"}
-        (path / "upstream.auto.tfvars.json").write_text(json.dumps(cfg))
-        Client(self.root)("create", "-f", "-", stdin="private payload")
+        Client(cfg)("create", "-f", "-", stdin="private payload")
         command = run.call_args.args[0]
         self.assertEqual(command[:4], ["kubectl", "--kubeconfig=/private/kubeconfig",
                                        "--context=gke_example-dev_us-central1_kdp-dev",
@@ -41,15 +39,24 @@ class TargetTests(unittest.TestCase):
         self.assertNotIn("private payload", command)
         self.assertEqual(run.call_args.kwargs["stderr"], subprocess.DEVNULL)
 
+
 def application(name, project, **source):
+    metadata = {"name": name, "namespace": "argocd", "uid": "uid-" + name, "labels": {r.OWNER: r.MANAGER}}
+    if name != "kdp-root":
+        metadata["annotations"] = {"argocd.argoproj.io/tracking-id": f"kdp-root:argoproj.io/Application:argocd/{name}"}
     return {
-        "metadata": {"name": name, "namespace": "argocd", "labels": {r.OWNER: r.MANAGER}},
+        "metadata": metadata,
         "spec": {
             "project": project,
             "source": {"repoURL": LOCK["repo"], "targetRevision": LOCK["revision"], **source},
-            "destination": {"namespace": r.APP, "server": "https://kubernetes.default.svc"},
+            "destination": {"namespace": "argocd" if name == "kdp-root" else r.APP,
+                            "server": "https://kubernetes.default.svc"},
         },
     }
+
+
+def parent(lock, phase):
+    return application("kdp-root", "platform-root", **r.release.root_source(lock, phase))
 
 
 def policy(namespace, name):
@@ -62,9 +69,11 @@ class Cluster:
     def __init__(self):
         self.crd = True
         self.vpa = None
+        self.parent = parent(LOCK, "a")
+        self.on_detach = None
         self.application = application("orders", "delivery", path="deploy/charts/http-service",
                                        helm={"valueFiles": ["../../applications/orders/values.yaml"]})
-        self.policy_app = application("network-policy", "platform-network", path="deploy/platform/overlays/orders")
+        self.policy_app = application("network-policy", "platform-network", path="deploy/kubernetes-baseline/network-policies/overlays/orders")
         self.policies = {
             r.APP: [policy(r.APP, "client-to-http")],
             r.DB: [policy(r.DB, "api-to-database"), policy(r.DB, "migrate-to-database")],
@@ -97,6 +106,15 @@ class Cluster:
             return "crd/installed" if self.crd else ""
         if args[:2] == ("get", "pv"):
             return json.dumps({"items": [self.volume] if self.volume else []})
+        if args[:2] == ("delete", "--raw"):
+            if (args[2:] != ("/api/v1/namespaces/data-dev/persistentvolumeclaims/data-postgres-0", "-f", "-")
+                    or json.loads(stdin)["preconditions"]["uid"] != self.claim["metadata"]["uid"]):
+                raise AssertionError("Expected the original PVC UID and namespace.")
+            self.claim = None
+            self.changes.append("pvc/" + r.CLAIM)
+            return ""
+        if args == ("-n", r.DB, "wait", "--for=delete", "pvc/" + r.CLAIM, "--timeout=3m") and not self.claim:
+            return ""
         if args[0] == "wait":
             if args[1:3] != ("--for=delete", "pv/pvc-dev") or self.claim:
                 raise AssertionError("Wait for the expected disk after releasing its claim.")
@@ -109,10 +127,14 @@ class Cluster:
         if action == "delete":
             if "--wait=true" not in options:
                 raise AssertionError("Expected blocking deletes.")
-            if resource in (APPLICATION, r.ARGO + "/http-service", POLICY_APP):
+            if resource in (ROOT_APP, APPLICATION, r.ARGO + "/http-service", POLICY_APP):
                 if "--cascade=orphan" not in options:
                     raise AssertionError("Detach first.")
-                if resource == POLICY_APP:
+                if resource == ROOT_APP:
+                    self.parent = None
+                    if self.on_detach:
+                        self.on_detach(self)
+                elif resource == POLICY_APP:
                     self.policy_app = None
                 else:
                     self.application = None
@@ -120,7 +142,7 @@ class Cluster:
                 name = resource.split("/")[1]
                 self.policies[ns].remove(next(p for p in self.policies[ns] if p["metadata"]["name"] == name))
             elif resource == "pvc/" + r.CLAIM:
-                self.claim = None
+                raise AssertionError("Unconditional claim deletion is unsafe.")
             else:
                 del self.owners[ns, resource]
             self.changes.append(resource)
@@ -130,7 +152,7 @@ class Cluster:
         if resource == r.ARGO:
             if not self.crd:
                 raise AssertionError("CRD does not exist.")
-            return json.dumps({"items": [a for a in (self.policy_app, self.application) if a]})
+            return json.dumps({"items": [a for a in (self.policy_app, self.application, self.parent) if a]})
         if resource == "networkpolicies.networking.k8s.io":
             baseline = {"metadata": {"name": "default-deny-ingress", "namespace": ns}}
             return json.dumps({"items": [baseline, *self.policies[ns]]})
@@ -155,15 +177,37 @@ class Cluster:
 class RetirementTests(unittest.TestCase):
     def setUp(self):
         self.kube = Cluster()
+        inspection = patch("scripts.retire.subprocess.run")
+        self.inspect = inspection.start()
+        self.addCleanup(inspection.stop)
         for target, value in (("builtins.input", PROJECT), ("scripts.retire.sys.stdin.isatty", True),
                               ("builtins.print", None)):
             mock = patch(target, return_value=value)
             mock.start()
             self.addCleanup(mock.stop)
 
+    def test_claim_swap_during_final_inventory_is_detected(self):
+        def swap(*args, **kwargs):
+            self.kube.claim["metadata"]["uid"] = "replacement"
+            self.kube.volume["spec"]["claimRef"]["uid"] = "replacement"
+
+        self.inspect.side_effect = swap
+        with self.assertRaisesRegex(SystemExit, "Storage changed"):
+            r.retire(self.kube, PROJECT, LOCK)
+        self.assertTrue(self.kube.claim)
+
+    def test_unexpected_namespace_objects_block_claim_deletion(self):
+        self.inspect.side_effect = subprocess.CalledProcessError(1, ["inspect"])
+        with self.assertRaises(subprocess.CalledProcessError):
+            r.retire(self.kube, PROJECT, LOCK)
+        self.inspect.assert_called_once_with(["bash", "scripts/namespaces.sh", "inspect", "--before-pvc"], check=True)
+        self.assertNotIn("pvc/" + r.CLAIM, self.kube.changes)
+        self.assertTrue(self.kube.claim)
+
     def test_detach_first_wait_for_disk_before_secrets_and_retry(self):
         r.retire(self.kube, PROJECT, LOCK)
-        expected = [APPLICATION, POLICY_APP, *(name for _, name, _ in (r.managed_resources("orders") + r.DATABASE)),
+        expected = [ROOT_APP, APPLICATION, POLICY_APP,
+                    *(name for _, name, _ in (r.managed_resources("orders") + r.DATABASE)),
                     "networkpolicy/client-to-http", "networkpolicy/api-to-database", "networkpolicy/migrate-to-database",
                     "pvc/" + r.CLAIM, "wait for disk", *(name for _, name, _ in r.SECRETS)]
         self.assertEqual(self.kube.changes, expected)
@@ -182,13 +226,14 @@ class RetirementTests(unittest.TestCase):
         r.retire(self.kube, PROJECT, LOCK)
 
     def test_http_retirement_only_touches_http_and_its_policy(self):
-        with self.assertRaisesRegex(SystemExit, "selected workload"):
+        with self.assertRaisesRegex(SystemExit, "Application ownership"):
             r.retire(self.kube, PROJECT, HTTP)
         self.assertFalse(self.kube.changes)
+        self.kube.parent = parent(HTTP, "b")
         self.kube.application = application("http-service", "delivery", path="deploy/charts/http-service",
                                             helm={"valueFiles": ["../../applications/http-service/values.yaml",
                                                                  "../../applications/http-service/release-b.yaml"]})
-        self.kube.policy_app["spec"]["source"]["path"] = "deploy/platform/overlays/http-service"
+        self.kube.policy_app["spec"]["source"]["path"] = "deploy/kubernetes-baseline/network-policies/overlays/http-service"
         self.kube.policies = {r.APP: [policy(r.APP, "client-to-http")], r.DB: []}
         with self.assertRaisesRegex(SystemExit, "PersistentVolumeClaim"):
             r.retire(self.kube, PROJECT, HTTP)
@@ -199,23 +244,83 @@ class RetirementTests(unittest.TestCase):
         self.kube.tracking = {k.replace("orders", "http-service"): v.replace("orders", "http-service")
                               for k, v in self.kube.tracking.items()}
         r.retire(self.kube, PROJECT, HTTP)
-        self.assertEqual(self.kube.changes, [r.ARGO + "/http-service", POLICY_APP, "hpa/http-service",
+        self.assertEqual(self.kube.changes, [ROOT_APP, r.ARGO + "/http-service", POLICY_APP, "hpa/http-service",
                                              "deployment/http-service", "service/http-service",
                                              "networkpolicy/client-to-http"])
         r.assert_retired(self.kube)
 
     def test_partial_policy_install_and_missing_policy_application(self):
+        self.kube.parent = parent(LOCK, "network")
         self.kube.application = None
         self.kube.claim = self.kube.volume = None
         self.kube.owners.clear()
         self.kube.policies[r.DB] = []
         r.retire(self.kube, PROJECT, LOCK)
-        self.assertEqual(self.kube.changes, [POLICY_APP, "networkpolicy/client-to-http"])
+        self.assertEqual(self.kube.changes, [ROOT_APP, POLICY_APP, "networkpolicy/client-to-http"])
         cluster = Cluster()
         cluster.policy_app = None
         r.retire(cluster, PROJECT, LOCK)
         self.assertNotIn(POLICY_APP, cluster.changes)
         r.assert_retired(cluster)
+
+    def test_only_approved_parent_and_child_sources_can_be_detached(self):
+        for mutate in (
+            lambda c: c.parent["metadata"].update(finalizers=["resources-finalizer.argocd.argoproj.io"]),
+            lambda c: c.parent["metadata"].update(labels={}),
+            lambda c: c.parent["metadata"].update(ownerReferences=[{"uid": "another"}]),
+            lambda c: c.parent["spec"].update(project="delivery"),
+            lambda c: c.parent["spec"]["destination"].update(namespace=r.APP),
+            lambda c: c.parent["spec"]["source"].update(targetRevision="main"),
+            lambda c: c.parent["spec"]["source"]["helm"]["valuesObject"].update(unexpected={}),
+            lambda c: c.parent["spec"]["source"]["helm"]["valuesObject"]["network"]["spec"].update(project="other"),
+            lambda c: setattr(c, "parent", parent(LOCK, "network")),
+            lambda c: setattr(c, "parent", parent(LOCK, "b")),
+            lambda c: c.application["metadata"].update(annotations={}),
+            lambda c: c.policy_app["metadata"].update(annotations={"argocd.argoproj.io/tracking-id": "foreign"}),
+        ):
+            cluster = Cluster()
+            mutate(cluster)
+            with self.assertRaises(SystemExit):
+                r.retire(cluster, PROJECT, LOCK)
+            self.assertFalse(cluster.changes)
+
+    def test_no_candidate_lock_rejects_even_a_matching_b_tree(self):
+        self.kube.parent = parent(LOCK, "b")
+        self.kube.application["spec"]["source"]["helm"]["valueFiles"].append("../../applications/orders/release-b.yaml")
+        with self.assertRaisesRegex(SystemExit, "selected workload"):
+            r.retire(self.kube, PROJECT, {**LOCK, "candidate": None})
+        self.assertFalse(self.kube.changes)
+
+    def test_wait_for_sync_or_deletion_before_detaching_any_application(self):
+        for target in ("parent", "application", "policy_app"):
+            for update in ({"operation": {"sync": {}}}, {"status": {"operationState": {"phase": "Running"}}},
+                           {"status": {"operationState": {"phase": "Terminating"}}}):
+                cluster = Cluster()
+                getattr(cluster, target).update(update)
+                with self.assertRaisesRegex(SystemExit, "active"):
+                    r.retire(cluster, PROJECT, LOCK)
+                self.assertFalse(cluster.changes)
+        self.kube.parent["metadata"]["deletionTimestamp"] = "2026-01-01T12:00:00Z"
+        with self.assertRaisesRegex(SystemExit, "active"):
+            r.retire(self.kube, PROJECT, LOCK)
+        self.assertFalse(self.kube.changes)
+
+    def test_detach_rechecks_children_and_allows_resume_with_parent_absent(self):
+        for change in (
+            lambda c: c.policy_app["metadata"].update(labels={}),
+            lambda c: c.application["metadata"].update(uid="replaced"),
+            lambda c: c.application.update(operation={"sync": {}}),
+        ):
+            cluster = Cluster()
+            cluster.on_detach = change
+            with self.assertRaises(SystemExit):
+                r.retire(cluster, PROJECT, LOCK)
+            self.assertEqual(cluster.changes, [ROOT_APP])
+
+        self.kube.parent = None
+        r.retire(self.kube, PROJECT, LOCK)
+        self.assertEqual(self.kube.changes[:2], [APPLICATION, POLICY_APP])
+        r.assert_retired(self.kube)
 
     def test_orphaned_service_needs_our_exact_tracking_id(self):
         for value in ("", "another:/Service:app-dev/orders", "orders:/Service:elsewhere/orders"):
@@ -251,7 +356,7 @@ class RetirementTests(unittest.TestCase):
             lambda c: c.policy_app["spec"]["destination"].update(namespace=r.DB),
             lambda c: c.policy_app["spec"]["source"].update(repoURL="another.git"),
             lambda c: c.policy_app["spec"]["source"].update(path="another-path"),
-            lambda c: c.policy_app["spec"]["source"].update(path="deploy/platform/overlays/http-service"),
+            lambda c: c.policy_app["spec"]["source"].update(path="deploy/kubernetes-baseline/network-policies/overlays/http-service"),
             lambda c: c.policies[r.DB][0]["metadata"].update(labels={}),
             lambda c: c.policies[r.APP][0]["metadata"].update(annotations={}),
             lambda c: c.policies[r.APP].append(policy(r.APP, "unrelated")),

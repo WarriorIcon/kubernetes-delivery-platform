@@ -7,12 +7,11 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
 
 from .gke_target import verify_target
 from .identity import private_dir, verify_identity
 
-LAYERS = ("foundation", "cluster", "platform", "cloud-run")
+LAYERS = ("foundation", "cluster", "cloud-run")
 PRIVATE = private_dir()
 
 
@@ -44,7 +43,7 @@ def check_backend(path, bucket, prefix):
         raise SystemExit("Expected the default workspace in " + prefix)
 
 
-def check_environment(private):
+def check_environment(private, *, require_adc=True):
     # Keep the documented ADC and kubeconfig paths. Reject alternate identities,
     # endpoint redirects and Terraform debug logs before reading private state.
     prefixes = (
@@ -75,11 +74,12 @@ def check_environment(private):
         or os.environ.get("KUBECONFIG", str(private / "kubeconfig")) != str(private / "kubeconfig")
         or config.resolve() != config
         or adc.is_symlink()
-        or not adc.is_file()
-        or adc.stat().st_size == 0
+        or (require_adc and (not adc.is_file() or adc.stat().st_size == 0))
     ):
         raise SystemExit("Restore the private gcloud configuration and ADC from the dev guide.")
 
+    if not require_adc and not adc.exists():
+        return
     try:
         credentials = json.loads(adc.read_text())
         if not isinstance(credentials, dict) or credentials.get("type") != "authorized_user":
@@ -212,19 +212,17 @@ def inputs(root, layer, project, bucket):
         previous = root / "live/dev/foundation"
         check_backend(previous, bucket, "dev/foundation")
         values["node_service_account"] = output(previous, "node_service_account")
-    if layer == "platform":
-        from scripts.release import load
-
-        previous = root / "live/dev/cluster"
-        check_backend(previous, bucket, "dev/cluster")
-        values["location"] = output(previous, "location")
-        values["kubeconfig_path"] = str(PRIVATE / "kubeconfig")
-        values["cluster_server"] = verify_target(
-            values["kubeconfig_path"], project, values["location"], output(previous, "cluster_name")
-        )
-        # Bind namespace creation to the reviewed release, including saved-plan checks.
-        values["enable_database_namespace"] = load(root)["postgres"]
     return values
+
+
+def platform_target(root, project, bucket):
+    """Resolve kubectl directly from the reviewed cluster and the live DNS endpoint."""
+    previous = root / "live/dev/cluster"
+    check_backend(previous, bucket, "dev/cluster")
+    location = output(previous, "location")
+    kubeconfig = str(PRIVATE / "kubeconfig")
+    server = verify_target(kubeconfig, project, location, output(previous, "cluster_name"))
+    return {"project_id": project, "location": location, "kubeconfig_path": kubeconfig, "cluster_server": server}
 
 
 def initialize(root, layer, project, bucket):
@@ -302,24 +300,7 @@ def check_run_plan(path, saved, project, plan, revisions, retire_phase):
         raise SystemExit("No Cloud Run changes to apply. Inspect the current service and traffic.")
 
 
-def check_namespace_deletions(changes, database):
-    """Never approve deletion of a namespace outside the inspected installation."""
-    allowed = {"app-dev", "data-dev"} if database else {"app-dev"}
-    for item in changes:
-        change = item["change"]
-        if item["type"] != "kubernetes_namespace_v1" or "delete" not in change["actions"]:
-            continue
-        before = change.get("before") or {}
-        metadata = before.get("metadata")
-        if not isinstance(metadata, list) or len(metadata) != 1 or not isinstance(metadata[0], dict):
-            raise SystemExit("Missing namespace identity in the saved plan. Stop before deletion.")
-        namespace = metadata[0].get("name")
-        if (namespace not in allowed or before.get("id") != namespace
-                or item.get("address") != f'module.baseline["{namespace}"].kubernetes_namespace_v1.workload'):
-            raise SystemExit("Unrecognized namespace deletion. Review the previous installation and its inventory.")
-
-
-def check_layer(root, layer, project, bucket, plan=None, revisions=(), retire_phase=None):
+def check_layer(root, layer, project, bucket, plan=None, revisions=(), retire_phase=None, *, network_only=False):
     """Recheck the generated inputs and their sources before using a saved plan."""
     path = root / "live/dev" / layer
     check_inputs(path)
@@ -327,6 +308,10 @@ def check_layer(root, layer, project, bucket, plan=None, revisions=(), retire_ph
     expected = inputs(root, layer, project, bucket)
     if json.loads((path / "upstream.auto.tfvars.json").read_text()) != expected:
         raise SystemExit("Review the private inputs in " + layer)
+    if network_only:
+        if layer != "cluster" or plan not in (None, "retire.tfplan"):
+            raise SystemExit("Network recovery is restricted to cluster retirement.")
+        check_recovery_target(project, bucket)
     if plan:
         # Saved plans embed their own provider inputs. Never print or persist plan JSON.
         if (path / plan).is_symlink() or not (path / plan).is_file():
@@ -340,144 +325,92 @@ def check_layer(root, layer, project, bucket, plan=None, revisions=(), retire_ph
             raise SystemExit(f"The saved plan targets a different {layer}. Review and re-plan.")
         if layer == "cloud-run":
             return check_run_plan(path, saved, project, plan, revisions, retire_phase)
-        # Ordinary plans can also replace the cluster or a namespace.
-        target = {"cluster": "google_container_cluster", "platform": "kubernetes_namespace_v1"}[layer]
-        if plan == "retire.tfplan" or any(
-            change["type"] == target and "delete" in change["change"]["actions"]
-            for change in saved.get("resource_changes", [])
-        ):
-            if layer == "cluster":
-                check_platform_retired(root, bucket)
+        changes = saved.get("resource_changes", [])
+        if layer == "foundation":
+            if any("delete" in item["change"]["actions"] for item in changes):
+                raise SystemExit("Foundation removal requires a separate review.")
+            return
+        if plan == "retire.tfplan":
+            if any(item["change"]["actions"] not in (["delete"], ["no-op"]) for item in changes):
+                raise SystemExit("Expected a destroy-only cluster plan.")
+            if network_only:
+                check_network_deletions(changes, project)
             else:
-                check_namespace_deletions(saved.get("resource_changes", []), expected.get("enable_database_namespace") is True)
-                check_retirement(root)
+                check_platform_retired(root, project, bucket)
+        elif any("delete" in item["change"]["actions"] for item in changes):
+            raise SystemExit("Refusing replacement. Retire the existing dev cluster first.")
 
 
-def check_platform_retired(root, bucket):
-    """Require empty platform state or evidence the platform was never initialized."""
-    path = root / "live/dev/platform"
-    if not path.is_dir() or path.resolve() != path:
-        raise SystemExit("Expected the platform root.")
-    check_inputs(path)
-    if (path / ".terraform/terraform.tfstate").exists() or any(
-        ".tfstate" in p.name or ".tfplan" in p.name or ".tfvars" in p.name for p in path.iterdir()
-    ):
-        check_backend(path, bucket, "dev/platform")
-        require_empty_platform(path, bucket)
-        return
-
-    # Only an untouched root can skip the state read. Never infer absence from a failed lookup.
+def check_legacy_state(bucket):
+    """A previous Terraform release may still own the Kubernetes namespaces."""
     prefix = f"gs://{bucket}/dev/"
     try:
         listing = subprocess.check_output(
             ["gcloud", "storage", "ls", prefix], text=True, stderr=subprocess.DEVNULL, timeout=30
         )
         entries = {line.rstrip("/") for line in listing.splitlines() if line}
-        required = {prefix + "bootstrap", prefix + "cluster"}
-        if required <= entries <= {prefix + layer for layer in ("bootstrap", "foundation", "cluster", "cloud-run")}:
-            return
-    except (OSError, ValueError, subprocess.SubprocessError):
-        pass
-    raise SystemExit("Cannot verify an unused platform prefix. Inspect the GCS inventory.")
-
-
-def require_empty_platform(path, bucket):
-    # Require existing remote state before opening it. Never treat a missing object as empty.
-    try:
-        subprocess.run([
-            "gcloud", "storage", "objects", "describe", f"gs://{bucket}/dev/platform/default.tfstate"
-        ], check=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
-        # Check even deposed instances. Keep raw state in memory and out of diagnostics.
-        state = json.loads(subprocess.check_output(
-            ["terraform", "state", "pull"], cwd=path, stderr=subprocess.DEVNULL, timeout=60
-        ))
-        if not isinstance(state, dict) or not state.get("lineage") or state.get("resources") != []:
+        if not {prefix + "bootstrap", prefix + "cluster"} <= entries:
             raise ValueError
-    except (OSError, ValueError, subprocess.SubprocessError):
-        raise SystemExit("Expected an existing, readable and empty platform state.") from None
+        if prefix + "platform" not in entries:
+            return
+        # Never log state or treat an inaccessible legacy prefix as empty.
+        legacy = json.loads(subprocess.check_output(
+            ["gcloud", "storage", "cat", prefix + "platform/default.tfstate"],
+            text=True, stderr=subprocess.DEVNULL, timeout=60
+        ))
+        if not legacy.get("lineage") or legacy.get("resources") != []:
+            raise ValueError
+    except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
+        raise SystemExit("Check dev/platform state. Retire legacy namespaces on the original revision first.") from None
 
 
-def refresh_platform(root, project, bucket, previous_location=None):
-    """Rebind an empty platform after a same-project rebuild."""
-    path = root / "live/dev/platform"
-    check_inputs(path)
-    check_backend(path, bucket, "dev/platform")
-    generated = path / "upstream.auto.tfvars.json"
-    before = generated.read_bytes()
-    old = json.loads(before)
-    current = inputs(root, "platform", project, bucket)
-    if not isinstance(old, dict) or not old.get("cluster_server"):
-        raise SystemExit("Expected the original platform inputs.")
-    # A location change needs explicit confirmation of the previous target.
-    expected = {**current, "cluster_server": old["cluster_server"]}
-    # Only reselect the optional namespace after confirming the old state is empty.
-    if "enable_database_namespace" in current:
-        if "enable_database_namespace" not in old:
-            expected.pop("enable_database_namespace")
-        elif isinstance(old["enable_database_namespace"], bool):
-            expected["enable_database_namespace"] = old["enable_database_namespace"]
-        else:
-            raise SystemExit("Invalid previous namespace selection.")
-    if previous_location is not None:
-        if not re.fullmatch(r"[a-z]+-[a-z]+[0-9]+(?:-[a-z])?", previous_location):
-            raise SystemExit("Expected a previous GKE region or zone.")
-        expected["location"] = previous_location
-        if "zone" in old:
-            expected["zone"] = expected.pop("location")
-    if old != expected:
-        raise SystemExit("Check project, private kubeconfig and previous location before rebinding.")
-    if old == current:
-        raise SystemExit("The platform target is unchanged. Use init platform.")
-    require_empty_platform(path, bucket)
-
-    with TemporaryDirectory(dir=path) as tmp:
-        replacement = Path(tmp) / generated.name
-        replacement.write_text(json.dumps(current, indent=2) + "\n")
-        replacement.chmod(0o600)
-        if generated.is_symlink() or generated.read_bytes() != before:
-            raise SystemExit("The private platform inputs changed during verification.")
-        replacement.replace(generated)
-    print("Updated the verified platform target. Run init platform and review a fresh plan.")
+def check_recovery_target(project, bucket):
+    """Without Kubernetes, require explicit proof that both GKE and disks are absent."""
+    check_legacy_state(bucket)
+    for kind in ("container clusters", "compute disks"):
+        result = subprocess.run(
+            ["gcloud", *kind.split(), "list", "--project=" + project, "--format=json"],
+            capture_output=True, text=True, timeout=60, check=True,
+        )
+        # Partial inventories can exit successfully with a warning.
+        if result.stderr.strip() or json.loads(result.stdout) != []:
+            raise SystemExit("Recovery requires a clean inventory. Inspect " + kind + " in the dev project.")
 
 
-def check_retirement(root):
-    # Import only on teardown so preflight still works before Kubernetes exists.
-    from scripts.cluster_client import Client
-    from scripts.retire import assert_retired
-    assert_retired(Client(root))
+def check_network_deletions(changes, project):
+    expected = {
+        "module.network.google_compute_network.cluster": "kdp-dev-vpc",
+        "module.network.google_compute_subnetwork.cluster": "kdp-dev-nodes",
+        "module.network.google_compute_router.cluster": "kdp-dev-router",
+        "module.network.google_compute_router_nat.outbound": "kdp-dev-nat",
+    }
+    for item in changes:
+        change = item["change"]
+        if change["actions"] == ["no-op"]:
+            continue
+        before = change.get("before") or {}
+        if (change["actions"] != ["delete"] or item.get("address") not in expected
+                or before.get("project") != project or before.get("name") != expected[item["address"]]):
+            raise SystemExit("Expected only the reviewed dev networking resources during recovery.")
 
 
-def main():
-    os.umask(0o077)
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("preflight", "init", "refresh-platform"))
-    parser.add_argument("layer", nargs="?", choices=LAYERS)
-    parser.add_argument("--plan", help="Recheck the named saved plan before applying.")
-    parser.add_argument("--revisions", nargs="+", default=(), help="Recorded Cloud Run revisions, A then B.")
-    parser.add_argument("--retire-phase", choices=RUN_PHASES, help="Last applied phase for Cloud Run retirement.")
-    parser.add_argument("--previous-location", help="Confirm the previous region or zone after retirement.")
-    args = parser.parse_args()
-    if args.previous_location is not None and args.action != "refresh-platform":
-        parser.error("--previous-location requires refresh-platform.")
-    if args.plan is not None:
-        names = RUN_PHASES if args.layer == "cloud-run" else (args.layer,)
-        if (args.action != "preflight" or args.layer not in ("cluster", "platform", "cloud-run")
-                or args.plan not in {"retire.tfplan", *(name + ".tfplan" for name in names)}):
-            parser.error("--plan requires preflight and a matching cluster, platform or Cloud Run plan.")
-    if args.revisions and (args.layer != "cloud-run" or not args.plan):
-        parser.error("--revisions requires a Cloud Run plan.")
-    if bool(args.retire_phase) != (args.layer == "cloud-run" and args.plan == "retire.tfplan"):
-        parser.error("--retire-phase is required only for a Cloud Run retirement plan.")
-    if args.action == "init" and not args.layer:
-        parser.error("init requires a layer.")
-    if args.action == "refresh-platform" and args.layer:
-        parser.error(f"{args.action} takes no layer.")
-    root = Path(__file__).resolve().parents[1] / "infra"
+def check_platform_retired(root, project, bucket):
+    """A cluster destroy must never strand workloads or a bound disk."""
+    from .cluster_client import Client
+    from .retire import assert_retired
+
+    check_legacy_state(bucket)
+    kube = Client(platform_target(root, project, bucket))
+    if kube("get", "namespace", "app-dev", "data-dev", "--ignore-not-found", "-o", "name").strip():
+        raise SystemExit("Workload namespaces still exist. Run make dev-down before cluster deletion.")
+    assert_retired(kube)
+    if kube("get", "pv", "-o", "name").strip():
+        raise SystemExit("Review remaining volumes before deleting the cluster.")
+
+
+def verified_project(root):
     check_checkout(root)
     account = preflight(root)
-    if args.action == "preflight" and not args.layer:
-        print("Verified gcloud and ADC user:", account)
-        return
     bootstrap = root / "bootstrap/dev"
     project = output(bootstrap, "project_id")
     bucket = output(bootstrap, "state_bucket")
@@ -485,13 +418,57 @@ def main():
             or not re.fullmatch(r"tfstate-dev-[a-f0-9]{24}", bucket)):
         raise SystemExit("Unexpected bootstrap outputs.")
     check_backend(bootstrap, bucket, "dev/bootstrap")
-    if args.action == "init":
+    return account, project, bucket
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("preflight", "init"))
+    parser.add_argument("layer", nargs="?", choices=(*LAYERS, "platform"))
+    parser.add_argument("--plan", help="Recheck a saved plan before applying.")
+    parser.add_argument("--revisions", nargs="+", default=(), help="Recorded Cloud Run revisions, A then B.")
+    parser.add_argument("--retire-phase", choices=RUN_PHASES, help="Last Cloud Run phase before retirement.")
+    parser.add_argument("--retired", action="store_true", help="Require no workloads before namespace removal.")
+    parser.add_argument("--network-only", action="store_true", help="Recover after verified GKE deletion.")
+    args = parser.parse_args()
+    if args.network_only and (args.action != "preflight" or args.layer != "cluster"):
+        parser.error("--network-only requires preflight cluster.")
+    if args.retired and (args.action != "preflight" or args.layer != "platform"):
+        parser.error("--retired requires preflight platform.")
+    if args.plan is not None:
+        names = RUN_PHASES if args.layer == "cloud-run" else (args.layer,)
+        allowed = {name + ".tfplan" for name in names if name}
+        if args.layer in ("cluster", "cloud-run"):
+            allowed.add("retire.tfplan")
+        if args.action != "preflight" or args.layer not in LAYERS or args.plan not in allowed:
+            parser.error("--plan requires preflight and a matching foundation, cluster or Cloud Run plan.")
+    if args.revisions and (args.layer != "cloud-run" or not args.plan):
+        parser.error("--revisions requires a Cloud Run plan.")
+    if bool(args.retire_phase) != (args.layer == "cloud-run" and args.plan == "retire.tfplan"):
+        parser.error("--retire-phase is required only for a Cloud Run retirement plan.")
+    if args.action == "init" and not args.layer:
+        parser.error("init requires a layer.")
+    root = Path(__file__).resolve().parents[1] / "infra"
+    if not args.layer:
+        check_checkout(root)
+        print("Verified gcloud and ADC user:", preflight(root))
+        return
+    account, project, bucket = verified_project(root)
+    if args.layer == "platform":
+        target = platform_target(root, project, bucket)
+        if args.action == "init":
+            check_legacy_state(bucket)
+        if args.retired:
+            from .cluster_client import Client
+            from .retire import assert_retired
+            assert_retired(Client(target))
+    elif args.action == "init":
         initialize(root, args.layer, project, bucket)
-    elif args.action == "preflight":
-        check_layer(root, args.layer, project, bucket, args.plan, args.revisions, args.retire_phase)
-        print("Verified user, project and layer:", account, project, args.layer)
     else:
-        refresh_platform(root, project, bucket, args.previous_location)
+        check_layer(root, args.layer, project, bucket, args.plan, args.revisions, args.retire_phase,
+                    network_only=args.network_only)
+    print("Verified user, project and layer:", account, project, args.layer)
 
 
 if __name__ == "__main__":
