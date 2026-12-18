@@ -9,7 +9,7 @@ import unittest
 import yaml
 
 
-@unittest.skipUnless(Path("deploy/applications/url-shortener").is_dir(), "Optional shortener example excluded")
+@unittest.skipUnless(Path("deploy/applications/url-shortener/dev").is_dir(), "Optional shortener example excluded")
 class TrackedImageTemplate(unittest.TestCase):
     def test_rendered_generator_accepts_only_pinned_shortener_images(self):
         tree = subprocess.check_output([

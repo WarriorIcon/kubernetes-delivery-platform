@@ -1,12 +1,12 @@
 apiVersion: v1
 kind: Service
 metadata:
-  name: http-service-preview
+  name: hello-world-preview
   namespace: rollout-demo
 spec:
   type: ClusterIP
   selector:
-    app.kubernetes.io/name: http-service
+    app.kubernetes.io/name: hello-world
   ports:
     - name: http
       port: 8080

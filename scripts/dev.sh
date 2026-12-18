@@ -30,7 +30,7 @@ apply_plan() {
 }
 
 check_workload() {
-  [[ $workload == "${WORKLOAD:-http-service}" ]] || stop 'WORKLOAD differs from the prepared release.'
+  [[ $workload == "${WORKLOAD:-hello-world}" ]] || stop 'WORKLOAD differs from the prepared release.'
 }
 
 provision() {
@@ -38,7 +38,7 @@ provision() {
   # A release lock can be prepared in advance. Namespace receipts indicate an installation.
   [[ ! -e $dev/namespaces && ! -L $dev/namespaces ]] ||
     stop 'An installation is already recorded. Use make dev-status and review it before rebuilding.'
-  make release-ready WORKLOAD="${WORKLOAD:-http-service}"
+  make release-ready WORKLOAD="${WORKLOAD:-hello-world}"
   selected=$(python3 scripts/release.py --check)
   read -r workload storage extras <<< "$selected"
   check_workload

@@ -17,7 +17,7 @@ APPLICATION = r.ARGO + "/orders"
 POLICY_APP = r.ARGO + "/network-policy"
 ROOT_APP = r.ARGO + "/kdp-root"
 LOCK = {"repo": "https://github.com/example/platform.git", "revision": "a" * 40}
-HTTP = {**LOCK, "workload": "http-service", "postgres": False, "candidate": "digest"}
+HTTP = {**LOCK, "workload": "hello-world", "postgres": False, "candidate": "digest"}
 LOCK.update(workload="orders", postgres=True, candidate="digest")
 LOCK["image"] = "ghcr.io/example/go-orders@sha256:" + "b" * 64
 
@@ -72,8 +72,8 @@ class Cluster:
         self.vpa = None
         self.parent = parent(LOCK, "a")
         self.on_detach = None
-        self.application = application("orders", "delivery", path="deploy/charts/http-service",
-                                       helm={"valueFiles": ["../../applications/orders/values.yaml"]})
+        self.application = application("orders", "delivery", path="deploy/helm/charts/http-application",
+                                       helm={"valueFiles": ["../../../applications/orders/dev/values.yaml"]})
         self.policy_app = application("network-policy", "platform-network", path="deploy/kubernetes-baseline/network-policies/overlays/orders")
         self.policies = {
             r.APP: [policy(r.APP, "client-to-http")],
@@ -135,7 +135,7 @@ class Cluster:
                     raise AssertionError("Retain workload resources while detaching the generator.")
                 self.generator = None
                 self.application["metadata"].pop("ownerReferences")
-            elif resource in (ROOT_APP, APPLICATION, r.ARGO + "/http-service", POLICY_APP):
+            elif resource in (ROOT_APP, APPLICATION, r.ARGO + "/hello-world", POLICY_APP):
                 if "--cascade=orphan" not in options:
                     raise AssertionError("Detach first.")
                 if resource == ROOT_APP:
@@ -240,22 +240,22 @@ class RetirementTests(unittest.TestCase):
             r.retire(self.kube, PROJECT, HTTP)
         self.assertFalse(self.kube.changes)
         self.kube.parent = parent(HTTP, "b")
-        self.kube.application = application("http-service", "delivery", path="deploy/charts/http-service",
-                                            helm={"valueFiles": ["../../applications/http-service/values.yaml",
-                                                                 "../../applications/http-service/release-b.yaml"]})
-        self.kube.policy_app["spec"]["source"]["path"] = "deploy/kubernetes-baseline/network-policies/overlays/http-service"
+        self.kube.application = application("hello-world", "delivery", path="deploy/helm/charts/http-application",
+                                            helm={"valueFiles": ["../../../applications/hello-world/dev/values.yaml",
+                                                                 "../../../applications/hello-world/dev/release-b.yaml"]})
+        self.kube.policy_app["spec"]["source"]["path"] = "deploy/kubernetes-baseline/network-policies/overlays/hello-world"
         self.kube.policies = {r.APP: [policy(r.APP, "client-to-http")], r.DB: []}
         with self.assertRaisesRegex(SystemExit, "PersistentVolumeClaim"):
             r.retire(self.kube, PROJECT, HTTP)
         self.assertFalse(self.kube.changes)
         self.kube.claim = self.kube.volume = None
         self.kube.owners = {(ns, resource): owner
-                            for ns, resource, owner in r.managed_resources("http-service")}
-        self.kube.tracking = {k.replace("orders", "http-service"): v.replace("orders", "http-service")
+                            for ns, resource, owner in r.managed_resources("hello-world")}
+        self.kube.tracking = {k.replace("orders", "hello-world"): v.replace("orders", "hello-world")
                               for k, v in self.kube.tracking.items()}
         r.retire(self.kube, PROJECT, HTTP)
-        self.assertEqual(self.kube.changes, [ROOT_APP, r.ARGO + "/http-service", POLICY_APP, "hpa/http-service",
-                                             "deployment/http-service", "service/http-service",
+        self.assertEqual(self.kube.changes, [ROOT_APP, r.ARGO + "/hello-world", POLICY_APP, "hpa/hello-world",
+                                             "deployment/hello-world", "service/hello-world",
                                              "networkpolicy/client-to-http"])
         r.assert_retired(self.kube)
 
@@ -324,7 +324,7 @@ class RetirementTests(unittest.TestCase):
 
     def test_no_candidate_lock_rejects_even_a_matching_b_tree(self):
         self.kube.parent = parent(LOCK, "b")
-        self.kube.application["spec"]["source"]["helm"]["valueFiles"].append("../../applications/orders/release-b.yaml")
+        self.kube.application["spec"]["source"]["helm"]["valueFiles"].append("../../../applications/orders/dev/release-b.yaml")
         with self.assertRaisesRegex(SystemExit, "selected workload"):
             r.retire(self.kube, PROJECT, {**LOCK, "candidate": None})
         self.assertFalse(self.kube.changes)
@@ -394,7 +394,7 @@ class RetirementTests(unittest.TestCase):
             lambda c: c.policy_app["spec"]["destination"].update(namespace=r.DB),
             lambda c: c.policy_app["spec"]["source"].update(repoURL="another.git"),
             lambda c: c.policy_app["spec"]["source"].update(path="another-path"),
-            lambda c: c.policy_app["spec"]["source"].update(path="deploy/kubernetes-baseline/network-policies/overlays/http-service"),
+            lambda c: c.policy_app["spec"]["source"].update(path="deploy/kubernetes-baseline/network-policies/overlays/hello-world"),
             lambda c: c.policies[r.DB][0]["metadata"].update(labels={}),
             lambda c: c.policies[r.APP][0]["metadata"].update(annotations={}),
             lambda c: c.policies[r.APP].append(policy(r.APP, "unrelated")),

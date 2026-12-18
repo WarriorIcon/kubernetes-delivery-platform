@@ -12,14 +12,14 @@ READ = {"get", "list", "watch"}
 
 class ArgoAccessTests(unittest.TestCase):
     def test_cluster_template_uses_the_local_identity(self):
-        cluster = yaml.safe_load((ARGO / "cluster.yaml").read_text())
+        cluster = yaml.safe_load((ARGO / "bootstrap/cluster.yaml").read_text())
         self.assertEqual(cluster["stringData"], {
             "name": "in-cluster", "namespaces": "argocd,app-dev", "clusterResources": "false",
             "server": "https://kubernetes.default.svc", "config": "{}",
         })
 
     def grants(self, filename, namespace):
-        objects = list(yaml.safe_load_all((ARGO / filename).read_text()))
+        objects = list(yaml.safe_load_all((ARGO / "rbac" / filename).read_text()))
         roles = {o["metadata"]["name"]: o["rules"] for o in objects if o["kind"] == "Role"}
         permissions = {}
         for obj in objects:
@@ -42,7 +42,7 @@ class ArgoAccessTests(unittest.TestCase):
         managed = {("apps", "deployments"), ("", "services"), ("autoscaling", "horizontalpodautoscalers")}
         visible = managed | {("", "pods"), ("", "events"), ("apps", "replicasets")}
         reconcile = READ | {"create", "update", "patch", "delete"}
-        self.assertEqual(self.grants("access.yaml", "app-dev"), {
+        self.assertEqual(self.grants("app-dev-workloads.yaml", "app-dev"), {
             "argocd-server": {(*res, ()): READ for res in visible},
             "argocd-application-controller": {
                 **{(*res, ()): reconcile if res in managed else READ for res in visible},
@@ -54,15 +54,15 @@ class ArgoAccessTests(unittest.TestCase):
     def test_root_only_adds_controller_cache_reads(self):
         monitored = {("apps", "replicasets"), ("", "pods"), ("", "services"),
                      ("autoscaling", "horizontalpodautoscalers"), ("networking.k8s.io", "networkpolicies")}
-        self.assertEqual(self.grants("root-access.yaml", "argocd"), {
+        self.assertEqual(self.grants("argocd-cache.yaml", "argocd"), {
             "argocd-application-controller": {(*res, ()): {"list", "watch"} for res in monitored},
         })
 
     def test_policy_grants_exclude_deletion_and_changes_to_default_deny(self):
         policies = ("networking.k8s.io", "networkpolicies", ())
         for filename, namespace, names in (
-            ("network-access.yaml", "app-dev", ("client-to-http",)),
-            ("network-db-access.yaml", "data-dev", ("api-to-database", "migrate-to-database")),
+            ("app-dev-network.yaml", "app-dev", ("client-to-http",)),
+            ("data-dev-network.yaml", "data-dev", ("api-to-database", "migrate-to-database")),
         ):
             with self.subTest(namespace=namespace):
                 # The controller needs a consistent watch set across registered namespaces.

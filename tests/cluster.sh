@@ -28,6 +28,11 @@ kdev() {
     [[ $3 == "deploy/kubernetes-baseline/network-policies/overlays/$workload" && $failure != file ]]
     return
   fi
+  if [[ $3 == wait && $* == *'.helm.valueFiles['* ]]; then
+    local file=values.yaml
+    if [[ ${selected:-a} == b ]]; then file=release-b.yaml; fi
+    [[ $* == *"=../../../applications/$workload/dev/$file "* ]] || return 1
+  fi
   case "$3 $4" in
     "get networkpolicies") echo "${baseline-${closed}}" ;;
     "get applications.argoproj.io") echo "${selected:-a}" ;;

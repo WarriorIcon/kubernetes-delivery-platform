@@ -1,3 +1,5 @@
+# Pinned release A. With TRACK_DEV=true, Argo CD overrides the running API image from image.yaml.
+# The migration Job always uses this pinned image.
 image: ghcr.io/warrioricon/go-url-shortener@sha256:c52f9f1033bce4909d54e00aca6febc44824c6580b975ee12f000d44833ad40e
 runAsUser: 10001
 containerPort: 8080

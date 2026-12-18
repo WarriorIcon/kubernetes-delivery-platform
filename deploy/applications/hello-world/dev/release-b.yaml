@@ -1,1 +1,2 @@
+# Hello World B upgrades Google’s hello-app from 1.0.0 to 2.0.0.
 image: us-docker.pkg.dev/google-samples/containers/gke/hello-app@sha256:9b987009d04eb8f9ad3cc525a8e668ce985ce83fec015180a0619396127993fa

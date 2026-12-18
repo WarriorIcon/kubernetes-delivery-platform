@@ -1,28 +1,28 @@
-# Deliver one service to registered clusters
+# Deliver Hello World to registered clusters
 
-The dev installer registers one root Application on one cluster. Its ApplicationSet controller stays scaled to zero. This optional example uses a **separate central Argo CD installation**. It ships no registrations or credentials. Choose one controller for each workload.
+This optional example uses a **separate central Argo CD installation**. The dev installer manages a single cluster. It supplies no fleet registrations or credentials.
 
-| Pattern | Who selects targets? | Result |
+| Choose one pattern | Who selects targets? | What Argo CD creates |
 | --- | --- | --- |
-| [ApplicationSet](applicationset.yaml) | An administrator labels registered clusters | The controller generates one HTTP Application per match. |
-| [App of Apps](app-of-apps/root.yaml.in) | An administrator reviews a directory of [child Applications](app-of-apps/children/) | Syncing the parent creates the named children. |
+| [ApplicationSet](applicationset.yaml.in) | An administrator labels registered clusters | One Application per matching cluster |
+| [App of Apps](app-of-apps/root.yaml.in) | An administrator reviews each [child Application](app-of-apps/children/hello-world-dev-a.yaml.in) | The named children when the parent syncs |
 
-## Prepare the targets
+## Prepare each target
 
-1. Register remote clusters with unique DNS-safe names such as `dev-a`. Keep credentials in the central installation. Use annotation-based [resource tracking](https://argo-cd.readthedocs.io/en/stable/user-guide/resource_tracking/) so the release name `http-service` stays consistent across targets.
-2. Provision the restricted `app-dev` [namespace baseline](../../deploy/kubernetes-baseline/namespaces/app-dev/), `runtime` service account and [HTTP ingress exception](../../deploy/kubernetes-baseline/network-policies/overlays/http-service/) on each target. Keep network policy under separate ownership. Scope remote credentials to this namespace and the required resource kinds. Start with an unoccupied target.
-3. In your private configuration, replace the example URLs in [project.yaml](project.yaml) with exact registered API servers. Remove unused destinations. Install this AppProject centrally. It allows only Deployments, Services and HPAs in `app-dev`.
+1. Register a cluster with a DNS-safe name such as `dev-a`. Keep credentials in the central installation. Use annotation-based [resource tracking](https://argo-cd.readthedocs.io/en/stable/user-guide/resource_tracking/) so the Helm release name `hello-world` stays consistent across targets.
+2. Provision the [app-dev namespace baseline](../../deploy/kubernetes-baseline/namespaces/app-dev/), `runtime` service account and [Hello World ingress exception](../../deploy/kubernetes-baseline/network-policies/overlays/hello-world/). Scope the remote credentials to the namespace and required resource kinds. Start with an unoccupied target.
+3. In a private copy of [project.yaml](project.yaml), replace the example URLs with exact registered API servers. Remove unused destinations. Install the AppProject centrally. It permits only Deployments, Services and HPAs in `app-dev`.
 
-## Choose a pattern
+## Pin the sources
 
-**ApplicationSet** · Enable the ApplicationSet controller centrally. Review and install [the generator](applicationset.yaml). Add both `kdp.example/environment=dev` and `kdp.example/http-service=enabled` to one [cluster registration](https://argo-cd.readthedocs.io/en/stable/operator-manual/applicationset/Generators-Cluster/). Set these labels on the registration Secret. Verify `http-dev-a` is Synced and Healthy and check the remote pods before enrolling the next cluster.
+The `.yaml.in` files are templates. In your private copies, replace `REVIEWED_PLATFORM_COMMIT` with the full published Git SHA containing the [chart](../../deploy/helm/charts/http-application/) and [Hello World values](../../deploy/applications/hello-world/dev/values.yaml). Save the completed manifests without the `.in` suffix.
 
-**App of Apps** · Treat this as [administrator access](https://argo-cd.readthedocs.io/en/stable/operator-manual/cluster-bootstrapping/). In an administrator-only repository, set the [child](app-of-apps/children/http-dev-a.yaml) destination to the approved server. Preserve its directory path and publish the reviewed commit. Replace both repository placeholders and the commit placeholder in [root.yaml.in](app-of-apps/root.yaml.in) with that repository URL and full commit SHA. Apply the resulting AppProject and parent Application centrally. Inspect the parent diff, including each child's project, then manually sync `fleet-root`. The child syncs automatically.
+**ApplicationSet** · Enable the central ApplicationSet controller. Review and install the [generator](applicationset.yaml.in). Add `kdp.example/environment=dev` and `kdp.example/hello-world=enabled` to one [cluster registration Secret](https://argo-cd.readthedocs.io/en/stable/operator-manual/applicationset/Generators-Cluster/). Verify `hello-world-dev-a` is Synced and Healthy and check the pods before enrolling another cluster.
+
+**App of Apps** · Treat this as [administrator access](https://argo-cd.readthedocs.io/en/stable/operator-manual/cluster-bootstrapping/). Set the [child](app-of-apps/children/hello-world-dev-a.yaml.in) destination to the approved server. Publish it in the same directory in an administrator-only repository. In the [parent](app-of-apps/root.yaml.in), replace `REVIEWED_ADMIN_REPOSITORY` and `REVIEWED_ADMIN_COMMIT` with that repository URL and full Git SHA. Apply the AppProject and parent centrally. Review the diff including each child's project, then manually sync `fleet-root`. The child syncs automatically.
 
 ## Change or retire
 
-Both routes use the same [pinned platform revision](https://github.com/WarriorIcon/kubernetes-delivery-platform/commit/e18af70e134f28bcdf5c7ae864e6ba050ff3674c) and digest-pinned HTTP sample. Promote or revert by changing the workload commit in the owning manifest. For App of Apps, also advance the parent's admin commit and review its sync.
+Promote or revert by changing the platform SHA in the selected template's completed manifest. For App of Apps, also advance the parent's admin commit and review its sync.
 
-Before removal, stop generation or parent reconciliation. Verify ownership and finalizers, then remove the child without cascading. [Resource preservation](https://argo-cd.readthedocs.io/en/stable/operator-manual/applicationset/Application-Deletion/) can leave pods serving and incurring charges. Remove the verified remote workload and its dedicated ingress exception before unregistering the cluster. The single-cluster teardown does not manage fleet resources.
-
-Run `python3 -m unittest discover -s tests -p test_fleet.py` from the repository root for offline manifest checks. Live fleet operation has not been verified.
+Before removal, stop generation or parent reconciliation. Verify ownership and finalizers, then remove the child without cascading. [Resource preservation](https://argo-cd.readthedocs.io/en/stable/operator-manual/applicationset/Application-Deletion/) can leave pods serving and incurring charges. Remove the verified workload and its dedicated ingress exception before unregistering the cluster. The single-cluster teardown does not manage fleet resources.

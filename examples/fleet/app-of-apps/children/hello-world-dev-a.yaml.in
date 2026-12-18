@@ -1,7 +1,8 @@
+# Fleet template. Supply the full platform Git SHA before saving this file as YAML.
 apiVersion: argoproj.io/v1alpha1
 kind: Application
 metadata:
-  name: http-dev-a
+  name: hello-world-dev-a
   namespace: argocd
 spec:
   project: fleet-http
@@ -10,11 +11,11 @@ spec:
     namespace: app-dev
   source:
     repoURL: https://github.com/WarriorIcon/kubernetes-delivery-platform.git
-    targetRevision: e18af70e134f28bcdf5c7ae864e6ba050ff3674c
-    path: deploy/charts/http-service
+    targetRevision: REVIEWED_PLATFORM_COMMIT
+    path: deploy/helm/charts/http-application
     helm:
-      releaseName: http-service
-      valueFiles: [../../applications/http-service/values.yaml]
+      releaseName: hello-world
+      valueFiles: [../../../applications/hello-world/dev/values.yaml]
   syncPolicy:
     automated:
       selfHeal: true

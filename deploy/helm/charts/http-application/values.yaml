@@ -8,6 +8,8 @@ readinessPath: /
 # Startup and liveness checks share this endpoint.
 livenessPath: /
 
+# Override per application in deploy/applications/<name>/dev/values.yaml.
+# The HPA measures CPU use relative to the request.
 resources:
   requests:
     cpu: 100m

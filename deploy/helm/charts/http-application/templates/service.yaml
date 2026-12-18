@@ -8,6 +8,7 @@ metadata:
     app.kubernetes.io/managed-by: argocd
 spec:
   type: ClusterIP
+  # Match both revisions during a rollout. Readiness controls which pods can receive traffic.
   selector:
     app.kubernetes.io/name: {{ .Release.Name | quote }}
   ports:

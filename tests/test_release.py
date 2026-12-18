@@ -20,10 +20,10 @@ from scripts import release
 REPO = "https://github.com/example-owner/demo-platform.git"
 REVISION = "1" * 40
 PACKAGE = "example-owner/orders"
-APP = "deploy/applications/orders"
+APP = "deploy/applications/orders/dev"
 OVERLAY = "deploy/kubernetes-baseline/network-policies/overlays/orders"
-VALUES = "../../applications/orders/values.yaml"
-CANDIDATE = "../../applications/orders/release-b.yaml"
+VALUES = "../../../applications/orders/dev/values.yaml"
+CANDIDATE = "../../../applications/orders/dev/release-b.yaml"
 DESCRIPTOR = {"digest": "sha256:" + "a" * 64}
 MANIFEST = {"schemaVersion": 2, "mediaType": release.MANIFESTS[0], "config": DESCRIPTOR, "layers": [DESCRIPTOR]}
 TOKEN = b'{"token":"anonymous-marker"}'
@@ -169,10 +169,10 @@ class ReleaseTests(unittest.TestCase):
                 release.save(self.root, self.expected, recovery=True)
 
     def test_bare_recovery_allows_corrected_selection_without_rebinding_an_existing_release(self):
-        http = self.root.parent / "deploy/applications/http-service"
-        http.mkdir()
+        http = self.root.parent / "deploy/applications/hello-world/dev"
+        http.mkdir(parents=True)
         (http / "values.yaml").write_text(yaml.safe_dump({"image": self.image}))
-        wrong = release._binding(self.root, REPO, "http-service")
+        wrong = release._binding(self.root, REPO, "hello-world")
         release.remember_bare_cluster(self.root, wrong)
         self.assertEqual(release.load(self.root, recovery=True), wrong)
         self.fixture(postgres=True)
@@ -186,7 +186,7 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             release.remember_bare_cluster(self.root, wrong)
         with self.assertRaises(SystemExit):
-            release.prepare(self.root, REPO, "http-service")
+            release.prepare(self.root, REPO, "hello-world")
 
     def test_existing_release_cannot_be_rebound(self):
         self.prepare()
@@ -231,12 +231,12 @@ class ReleaseTests(unittest.TestCase):
     def argo_fixture(self):
         source = self.root.parent / "deploy/argocd"
         shutil.copytree(Path(__file__).resolve().parents[1] / "deploy/argocd", source, dirs_exist_ok=True)
-        pins = yaml.safe_load((source / "upstream.yaml").read_text())
+        pins = yaml.safe_load((source / "bootstrap/upstream.yaml").read_text())
         names = ["crds/application-crd.yaml", "crds/applicationset-crd.yaml",
                  "crds/appproject-crd.yaml"]
         self.assertCountEqual(pins["sha256"], names)
         pins["sha256"] = {name: sha256(name.encode()).hexdigest() for name in names}
-        (source / "upstream.yaml").write_text(yaml.safe_dump(pins))
+        (source / "bootstrap/upstream.yaml").write_text(yaml.safe_dump(pins))
         self.response.read.side_effect = [name.encode() for name in sorted(names)]
         return self.runtime / "argo-install"
 
@@ -250,11 +250,12 @@ class ReleaseTests(unittest.TestCase):
     def test_one_pinned_image_needs_no_candidate_or_ghcr(self):
         self.fixture(image="registry.example.org:5000/tenant/orders@" + DESCRIPTOR["digest"])
         root = Path(__file__).resolve().parents[1]
-        chart = root / release.CHART
-        self.assertCountEqual(
-            [p.relative_to(root).as_posix() for p in chart.rglob("*") if p.is_file()],
-            [name for name in self.names if name.startswith(release.CHART + "/")],
-        )
+        self.assertIn(release.ROOT_TEMPLATE, self.names)
+        for chart in (release.CHART, release.ROOT_CHART):
+            self.assertCountEqual(
+                [p.relative_to(root).as_posix() for p in (root / chart).rglob("*") if p.is_file()],
+                [name for name in self.names if name.startswith(chart + "/")],
+            )
         self.assertIn(f"{OVERLAY}/kustomization.yaml", self.names)
         self.assertIn("deploy/kubernetes-baseline/network-policies/base/kustomization.yaml", self.names)
         self.assertNotIn(f"{APP}/release-b.yaml", self.names)
@@ -272,7 +273,7 @@ class ReleaseTests(unittest.TestCase):
         self.check_network(cache, ["app-dev"])
         self.assertEqual(app["metadata"]["name"], "orders")
         self.assertEqual(app["spec"]["source"], {
-            "repoURL": REPO, "targetRevision": REVISION, "path": "deploy/charts/http-service",
+            "repoURL": REPO, "targetRevision": REVISION, "path": "deploy/helm/charts/http-application",
             "helm": {"valueFiles": [VALUES]},
         })
         for path in ("promote.yaml", "rollback.yaml"):
@@ -313,8 +314,8 @@ class ReleaseTests(unittest.TestCase):
         checks = (cache / "SHA256SUMS").read_text().splitlines()
         self.assertEqual({line.split()[1] for line in checks}, {
             "application-crd.yaml", "applicationset-crd.yaml", "appproject-crd.yaml",
-            "project.yaml", "network-project.yaml", "root-project.yaml", "cluster.yaml",
-            "root.yaml", "network-access.yaml", "child-network-policy.yaml", "child-orders.yaml",
+            "delivery.yaml", "platform-network.yaml", "platform-root.yaml", "cluster.yaml",
+            "root.yaml", "app-dev-network.yaml", "child-network-policy.yaml", "child-orders.yaml",
             "deploy.yaml", "promote.yaml", "rollback.yaml",
         })
         for check in checks:
@@ -349,7 +350,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertFalse(self.lock.exists())
 
     def check_network(self, cache, namespaces):
-        project = yaml.safe_load((cache / "network-project.yaml").read_text())
+        project = yaml.safe_load((cache / "platform-network.yaml").read_text())
         app = yaml.safe_load((cache / "child-network-policy.yaml").read_text())
         cluster = yaml.safe_load((cache / "cluster.yaml").read_text())
         self.assertEqual(cluster["stringData"]["namespaces"], ",".join(["argocd", *namespaces]))
@@ -384,12 +385,12 @@ class ReleaseTests(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             release.stage_argo(self.root, lock)
         self.check_network(cache, ["app-dev", "data-dev"])
-        project = yaml.safe_load((cache / "project.yaml").read_text())
+        project = yaml.safe_load((cache / "delivery.yaml").read_text())
         app = yaml.safe_load((cache / "child-orders.yaml").read_text())
         self.assertEqual(app["metadata"]["labels"]["app.kubernetes.io/managed-by"], "kdp-bootstrap")
         spec = app["spec"]
         self.assertEqual(spec["source"], {
-            "repoURL": REPO, "targetRevision": REVISION, "path": "deploy/charts/http-service",
+            "repoURL": REPO, "targetRevision": REVISION, "path": "deploy/helm/charts/http-application",
             "helm": {"valueFiles": [VALUES]},
         })
         self.assertTrue(spec["syncPolicy"]["automated"]["selfHeal"])
@@ -413,6 +414,9 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(parent["metadata"]["name"], "kdp-root")
         self.assertEqual(spec["destination"]["namespace"], "argocd")
         self.assertEqual(spec["project"], "platform-root")
+        self.assertEqual(spec["source"]["targetRevision"], REVISION)
+        self.assertEqual(spec["source"]["repoURL"], REPO)
+        self.assertEqual(spec["source"]["path"], release.ROOT_CHART)
         network, = release.children(spec["source"])
         self.assertNotIn("workload", spec["source"]["helm"]["valuesObject"])
         for name, values in (("deploy.yaml", [VALUES]), ("promote.yaml", [VALUES, CANDIDATE]),
@@ -483,6 +487,21 @@ class ReleaseTests(unittest.TestCase):
             else:
                 self.assertEqual(self.prepare()["image"], reference(body))
 
+    def test_only_tracking_reads_the_dev_image_and_never_falls_back_to_prod(self):
+        dev = self.root.parent / APP
+        prod = dev.parent / "prod"
+        prod.mkdir()
+        (prod / "image.yaml").write_text("image: " + reference(b"prod"))
+        with self.assertRaises(SystemExit):
+            release._binding(self.root, REPO, "orders", track=True)
+
+        (dev / "image.yaml").write_text("image: " + reference(b"tracked"))
+        self.assertEqual(release._binding(self.root, REPO, "orders"), self.expected)
+        tracked = release._binding(self.root, REPO, "orders", track=True)
+        self.assertEqual(tracked["tracked"], reference(b"tracked"))
+        self.assertNotIn(f"{APP}/image.yaml", self.names)
+        self.assertCountEqual(release.sources(self.root, tracked), [*self.names, f"{APP}/image.yaml"])
+
     def test_multi_service_lock_rbac_and_dev_tracking(self):
         lock = self.expected | {"tracked": self.image, "additional": {"catalog": self.image}}
         paths = release.sources(self.root, lock)
@@ -500,13 +519,13 @@ class ReleaseTests(unittest.TestCase):
         self.assertTrue((cache / "child-dev-image.yaml").exists())
         self.assertFalse((cache / "promote.yaml").exists())
         self.assertFalse((cache / "rollback.yaml").exists())
-        grants = yaml.safe_load_all((cache / "network-access.yaml").read_text())
+        grants = yaml.safe_load_all((cache / "app-dev-network.yaml").read_text())
         self.assertEqual([rule["resourceNames"] for grant in grants for rule in grant.get("rules", [])
                           if "resourceNames" in rule], [["client-to-http", "catalog-client-to-http"]])
-        project = yaml.safe_load((cache / "root-project.yaml").read_text())
+        project = yaml.safe_load((cache / "platform-root.yaml").read_text())
         self.assertEqual([o["kind"] for o in project["spec"]["namespaceResourceWhitelist"]],
                          ["Application", "ApplicationSet"])
-        (self.root.parent / APP / "dev-image.yaml").write_text("image: ghcr.io/other/team@" + DESCRIPTOR["digest"])
+        (self.root.parent / APP / "image.yaml").write_text("image: ghcr.io/other/team@" + DESCRIPTOR["digest"])
         with self.assertRaises(SystemExit):
             release.load(self.root)
 

@@ -1,5 +1,0 @@
-apiVersion: v2
-name: kdp-root
-description: Register network policies before enabling HTTP services
-type: application
-version: 0.1.0
